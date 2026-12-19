@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TamaPoke 6.78 · Mrs. Spock - Version - Germany · Installer</title>
+<title>TamaPoke 7.14 · Mrs. Spock - Version - Germany · Installer</title>
 <style>
   :root { --bg:#f2efe1; --ink:#2a2a36; --accent:#4f93c4; --ok:#58b868; --bad:#e8503a; --track:#d8d2bd; }
   * { box-sizing: border-box; }
@@ -41,11 +41,40 @@
   code { background:#0001; padding:.1em .4em; border-radius:5px; }
   a { color:var(--accent); }
   .note { font-size:.9rem; color:#6b6b76; }
+  button.main { background:var(--ink); color:#fff; }
+  button.main:hover:not(:disabled) { background:#3d3d4d; }
+  #step3 button:focus-visible { outline:3px solid #2d6f9e; outline-offset:2px; }
+  .opt { display:inline-block; vertical-align:middle; margin-left:.7rem; padding:0 .6rem; border:1px solid var(--track);
+         border-radius:999px; font-size:.8rem; font-weight:500; color:#6b6b76; background:#fff; line-height:1.5; }
+  .pack.s3 .pack-top > div:first-child { flex:1 1 16rem; min-width:0; }
+  .warn, .infobox, .badbox { display:flex; gap:.6rem; align-items:flex-start; border-radius:10px; padding:.7rem .95rem;
+                             font-size:.93rem; margin:1rem 0; line-height:1.5; }
+  .warn { background:#fdf3d0; border:1px solid #e3c968; color:#4a3b08; }
+  .infobox { background:#eaf3fa; border:1px solid #b4d3e8; color:#1f4a68; }
+  .badbox { background:#fdecea; border:1px solid #f0b8ae; color:#7d2312; }
+  .file { background:#fff; border:1px solid var(--track); border-radius:10px; padding:.8rem 1rem; margin-top:.75rem; }
+  .file-head { display:flex; gap:.6rem; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; }
+  .file-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:.85rem; word-break:break-all; font-weight:600; }
+  .file-sub { font-size:.85rem; color:#6b6b76; }
+  .badge-ok { font-size:.82rem; font-weight:600; color:#2f7d3e; white-space:nowrap; }
+  .tbl { display:grid; gap:.3rem 1rem; font-size:.95rem; margin-top:.7rem; align-items:baseline; }
+  .tbl .l { color:#6b6b76; }
+  .tbl .h { font-size:.8rem; font-weight:600; color:#6b6b76; }
+  .tbl .v { font-weight:500; word-break:break-word; }
+  .tbl .v.bad { color:#b3341f; font-weight:700; }
+  .confirm { border:2px solid var(--ink); border-radius:12px; padding:.9rem 1.1rem; margin-top:.9rem; background:#fff; }
+  .confirm-title { font-weight:600; font-size:1.05rem; }
+  .confirm p { margin:.6rem 0; }
+  .chk { display:flex; gap:.6rem; align-items:flex-start; cursor:pointer; margin:.8rem 0 .1rem; }
+  .chk input { width:1.15rem; height:1.15rem; margin:.3rem 0 0; accent-color:#2a2a36; flex:none; }
+  .small { font-size:.85rem; }
+  #log3 { font-family: ui-monospace, monospace; font-size:.85rem; background:#1b1b25; color:#d8dcf0;
+          border-radius:10px; padding:.75rem 1rem; margin-top:1rem; max-height:220px; overflow:auto; white-space:pre-wrap; display:none; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>🖖 TamaPoke <span id="ver">6.78</span>
+  <h1>🖖 TamaPoke <span id="ver">7.14</span>
     <span class="edition">Mrs. Spock - Version - Germany</span></h1>
   <p class="sub">A 493-Pokémon tamagotchi for the Waveshare ESP32-S3-Touch-AMOLED-1.75.
      Install it from your browser — no Arduino, no drivers.<br>
@@ -95,6 +124,59 @@
     <pre id="log"></pre>
   </div>
 
+  <h2><span class="num">3</span>Back up or restore your save<span class="opt">optional</span></h2>
+  <div class="step" id="step3">
+    <p>Your pet, your Pokédex and the settings are stored in the board's flash memory. Save them as a file on your computer, and put a saved game back on the board whenever you want.</p>
+
+    <div class="warn">
+      <span aria-hidden="true">⚠️</span>
+      <div><b>Don't copy a save onto an older program version.</b> A backup made with version <span class="ownver">7.14</span> may only go onto a board running <span class="ownver">7.14</span> or newer, because an older program can't read everything a newer one saves. This page checks that before it restores anything.</div>
+    </div>
+
+    <p class="note">Needs firmware <span class="minfw">7.11</span> or newer on the board. Close the step-1 install window first, then press <b>Connect board</b>. Only the game save is backed up, not the sprites on the microSD.</p>
+
+    <div class="row">
+      <button id="connect3">🔌 Connect board</button>
+      <span class="note" id="conn3" aria-live="polite">Not connected.</span>
+    </div>
+
+    <div class="infobox" id="fwold" style="display:none">
+      <span aria-hidden="true">ℹ️</span>
+      <div>The board says it runs firmware <b id="fwoldv"></b>. That is older than <span class="minfw">7.11</span> and can't hand over its save yet. Install version <span class="minfw">7.11</span> with step 1 first (reload this page before, so the port is free). A normal install (without Erase) keeps your pet.</div>
+    </div>
+    <div class="infobox" id="noans" style="display:none">
+      <span aria-hidden="true">ℹ️</span>
+      <div>The board did not answer. Possible reasons: it is still starting (wait a moment, then press <b>Check again</b>), it runs a firmware older than <span class="minfw">7.11</span> (install version <span class="minfw">7.11</span> with step 1 first; a normal install without Erase keeps your pet), or another board was chosen in the port list (press <b>Reconnect board</b> and choose again).
+        <div class="row" style="margin-top:.55rem"><button id="recheck">🔄 Check again</button></div>
+      </div>
+    </div>
+
+    <div class="pack s3">
+      <div class="pack-top">
+        <div>
+          <div class="pack-title">Back up</div>
+          <div class="pack-what">Reads the save from the board and stores it as a file on your computer.</div>
+        </div>
+        <button id="bkBtn">💾 Back up save</button>
+      </div>
+      <div class="pack-status" id="bkStatus" aria-live="polite">Connect the board first.</div>
+      <div id="bkCard"></div>
+    </div>
+
+    <div class="pack s3">
+      <div class="pack-top">
+        <div>
+          <div class="pack-title">Restore</div>
+          <div class="pack-what">Open a backup file to see what's inside (no board needed). Then you can put it on the board.</div>
+        </div>
+        <button id="openBtn">📂 Open backup file…</button>
+        <input type="file" id="fileIn" accept=".json,application/json" hidden>
+      </div>
+      <div id="rsArea" aria-live="polite"></div>
+    </div>
+    <pre id="log3"></pre>
+  </div>
+
   <p>How to play: Read in the <a href="https://github.com/Spocky2024/TamaPoke_MrsSpock" target="_blank" rel="noopener">repository</a>.</p>
 
   <p class="note">Sprites from <a href="https://github.com/PMDCollab/SpriteCollab" target="_blank">PMD SpriteCollab</a> (CC BY-NC).
@@ -118,19 +200,23 @@ const PACKS = [
 ];
 PACKS.forEach((p) => { p.mb = Math.round(p.bytes / 1e6); });
 // Timing in ms. The firmware gives up on a stalled transfer after 5 s.
-const T = { start: 8000, ack: 8000, done: 30000, resync: 6500, quiet: 500 };
+const T = { start: 8000, ack: 8000, done: 30000, resync: 6500, quiet: 500,
+            info: 2000, detect: 6000, boot: 20000, detectMax: 30000,   // step 3: asking the board who it is (see detectBoard)
+            getFirst: 5000, getLine: 3000, getAll: 30000 };            // step 3 (backup / restore)
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (m) => { const el = $('log'); el.style.display = 'block';
+const log = (m, id) => { const el = $(id || 'log'); el.style.display = 'block';
   el.textContent += m + '\n'; el.scrollTop = el.scrollHeight; };
 
 // version in the heading follows manifest.json (the static text is the fallback)
 fetch('manifest.json').then((r) => r.json()).then((m) => {
   if (m && m.version) { $('ver').textContent = m.version;
+    document.querySelectorAll('.ownver').forEach((e) => { e.textContent = m.version; });
     document.title = 'TamaPoke ' + m.version + ' · Mrs. Spock - Version - Germany · Installer'; }
 }).catch(() => {});
 $('totalmb').textContent = Math.round(PACKS.reduce((a, p) => a + p.bytes, 0) / 1e6);
+document.querySelectorAll('.minfw').forEach((e) => { e.textContent = '7.11'; });   // = MIN_FW (step 3)
 
 const supported = 'serial' in navigator;
 if (!supported) { $('unsupported').style.display = 'block'; $('connect').disabled = true; }
@@ -138,6 +224,9 @@ if (!supported) { $('unsupported').style.display = 'block'; $('connect').disable
 // ---------------------------------------------------------------- serial layer
 let port = null, reader = null, writer = null, lineBuf = '', pendingRead = null;
 let connected = false, busy = false;
+// step 3 (backup / restore): what the board told us, and what the page shows
+let board = null, boardErr = null, fwOld = false, silent = false, bootFw = null, checkNote = '', checking = false, expectDrop = false;
+let lastBackup = null, bkMsg = null, openedFile = null, rs = 'idle', rsMsg = null, rsCopy = null, safety = true;
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 // Exactly one read() is pending at a time. If a wait times out, that read stays
@@ -218,6 +307,7 @@ async function ensureSd() {
 
 async function closePort() {
   connected = false; pendingRead = null; lineBuf = '';
+  board = null; boardErr = null; fwOld = false; silent = false; bootFw = null; checkNote = ''; checking = false;
   try { if (reader) await reader.cancel(); } catch (e) {}
   try { if (reader) reader.releaseLock(); } catch (e) {}
   try { if (writer) writer.releaseLock(); } catch (e) {}
@@ -227,6 +317,7 @@ async function closePort() {
 
 function connectionLost(why) {
   if (!connected && !port) return;
+  if (expectDrop) { closePort().then(refresh); return; }   // the board restarts after a restore: expected
   log('Connection lost' + (why ? ': ' + why : '') + '. Switch the board on (PWR), then press "Connect board".');
   closePort().then(refresh);
 }
@@ -301,10 +392,11 @@ function refresh() {
   });
   $('connect').textContent = connected ? '🔌 Reconnect board' : '🔌 Connect board';
   $('connect').disabled = !supported || busy;
-  $('conn').textContent = connected ? 'Connected.' : 'Not connected.';
+  $('conn').textContent = connText();
   const all = S.every((s) => s.state === 'done');
   $('alldone').style.display = all ? 'block' : 'none';
   if (all) $('alldone').textContent = '✅ All four packs are on the card. Now restart the board: hold PWR to switch it off, then press PWR again.';
+  renderStep3();
 }
 
 async function runPack(i, fromStart) {
@@ -358,8 +450,448 @@ async function runPack(i, fromStart) {
   }
 }
 
-$('connect').onclick = async () => {
+// ======================================================================
+//  Step 3: back up / restore the save game (firmware 7.11 and newer).
+//  Commands over the same serial line: SAVEINFO (who are you?), SAVEGET (send the save as text lines + CRC-32),
+//  SAVEPUT <n> (receive n bytes of the same text, check everything, write, restart).
+//  The backup is a JSON file. The board checks it again completely (CRC-32, version, every key/type/value),
+//  and nothing is written to the board before the whole file has passed.
+// ======================================================================
+const MIN_FW = '7.11';
+const BANNER = /^TamaPoke fw v(\d{1,3}\.\d{1,3})$/;   // the first line every firmware prints when it starts ("TamaPoke fw v7.11")
+const FORMAT = 'TamaPokeMrsSpock-Save';
+const TYPES = ['u8', 'bool', 'u16', 'i16', 'u32', 'bytes', 'str'];
+
+// ---- small helpers
+const CRC_T = (() => { const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; }
+  return t; })();
+function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_T[(c ^ bytes[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+const hex8 = (n) => n.toString(16).padStart(8, '0');
+// "7.11" -> 7011 (same rule as the firmware); -1 = not a version
+const vnum = (s) => { const m = /^(\d{1,3})\.(\d{1,3})$/.exec(String(s)); return m ? (+m[1]) * 1000 + (+m[2]) : -1; };
+const pad2 = (n) => String(n).padStart(2, '0');
+const dateStamp = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+const backupName = (fw, d, suffix) => 'TamaPokeMrsSpock_V' + fw + '_' + dateStamp(d) + (suffix || '') + '.json';
+// the firmware sends the names in capitals ("MR. MIME"); the page shows them like the rest of the page ("Mr. Mime")
+const niceName = (n) => n.toLowerCase().replace(/(^|[ \-.])([a-z])/g, (m, a, b) => a + b.toUpperCase());
+const activeText = (i) => i.egg ? 'Egg' : (i.species >= 1 ? 'N.' + String(i.species).padStart(3, '0') + ' ' + niceName(i.name) : 'Unknown');
+const dexText = (i) => i.dex + ' / ' + i.dexTotal;
+const whenText = (iso) => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const log3 = (m) => log(m, 'log3');
+
+// tiny DOM builder; strings become text nodes (nothing from a file is ever parsed as HTML)
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  if (attrs) for (const k of Object.keys(attrs)) {
+    const v = attrs[k];
+    if (k === 'class') e.className = v;
+    else if (k === 'disabled') e.disabled = !!v;
+    else if (k === 'checked') e.checked = !!v;
+    else if (k.slice(0, 2) === 'on') e[k] = v;
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
+  return e;
+}
+
+// ---- the backup file: text lines <-> JSON
+// The lines are exactly what the board sends: "SAVE 1 <fw>", "I ...", "K <key> <type> <value>" ...; the file keeps every
+// value as the board wrote it, so the lines (and their CRC-32) can be rebuilt byte for byte.
+function validValue(t, v) {
+  if (typeof v !== 'string') return false;
+  switch (t) {
+    case 'u8': return /^(0|[1-9]\d{0,2})$/.test(v) && +v <= 255;
+    case 'bool': return v === '0' || v === '1';
+    case 'u16': return /^(0|[1-9]\d{0,4})$/.test(v) && +v <= 65535;
+    case 'i16': return /^(0|-?[1-9]\d{0,4})$/.test(v) && +v >= -32768 && +v <= 32767;
+    case 'u32': return /^(0|[1-9]\d{0,9})$/.test(v) && +v <= 4294967295;
+    case 'bytes': return /^([0-9a-f]{2}){1,1100}$/.test(v);
+    case 'str': return v === '-' || (/^([0-9a-f]{2}){1,23}$/.test(v) && v.match(/../g).every((b) => b !== '00'));
+    default: return false;
+  }
+}
+function buildLines(f) {
+  const i = f.info;
+  const lines = ['SAVE 1 ' + f.firmware, 'I ' + i.dex + ' ' + i.dexTotal + ' ' + i.species + ' ' + (i.egg ? 1 : 0) + ' ' + i.name];
+  for (const e of f.entries) lines.push('K ' + e.k + ' ' + e.t + ' ' + e.v);
+  return lines;
+}
+const linesText = (lines) => lines.map((l) => l + '\n').join('');
+const linesCrc = (lines) => hex8(crc32(enc.encode(linesText(lines))));
+
+// -> { kind: 'ok' } | { kind: 'foreign' | 'damaged' | 'newerFormat' }
+function validateFile(o) {
+  if (!o || typeof o !== 'object' || Array.isArray(o) || o.format !== FORMAT) return { kind: 'foreign' };
+  if (o.formatVersion !== 1) return { kind: (Number.isInteger(o.formatVersion) && o.formatVersion > 1) ? 'newerFormat' : 'damaged' };
+  const bad = { kind: 'damaged' };
+  if (typeof o.firmware !== 'string' || vnum(o.firmware) < 0) return bad;
+  if (typeof o.created !== 'string' || isNaN(Date.parse(o.created))) return bad;
+  const i = o.info;
+  if (!i || typeof i !== 'object') return bad;
+  if (!Number.isInteger(i.dex) || !Number.isInteger(i.dexTotal) || !Number.isInteger(i.species) || typeof i.egg !== 'boolean' || typeof i.name !== 'string') return bad;
+  if (i.dexTotal < 1 || i.dexTotal > 9999 || i.dex < 0 || i.dex > i.dexTotal || i.species < -1 || i.species > i.dexTotal) return bad;
+  if (!/^[ -~]{1,32}$/.test(i.name) || i.name !== i.name.trim() || i.egg !== (i.species < 0)) return bad;
+  if (!Array.isArray(o.entries) || o.entries.length < 1 || o.entries.length > 400) return bad;
+  const seen = new Set();
+  for (const e of o.entries) {
+    if (!e || typeof e !== 'object' || typeof e.k !== 'string' || typeof e.t !== 'string') return bad;
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(e.k) || !TYPES.includes(e.t) || !validValue(e.t, e.v) || seen.has(e.k)) return bad;
+    seen.add(e.k);
+  }
+  if (typeof o.crc32 !== 'string' || !/^[0-9a-f]{8}$/.test(o.crc32)) return bad;
+  if (linesCrc(buildLines(o)) !== o.crc32) return bad;
+  return { kind: 'ok' };
+}
+function fileText(f) {
+  return JSON.stringify({ format: f.format, formatVersion: f.formatVersion, firmware: f.firmware, created: f.created,
+    info: f.info, entries: f.entries.map((e) => ({ k: e.k, t: e.t, v: e.v })), crc32: f.crc32 }, null, 2) + '\n';
+}
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.style.display = 'none';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// ---- talking to the board
+// reads lines until `token` (-> 'ok'), an "ERR ..." line (-> 'err', with the line) or the timeout; other lines are ignored
+async function waitTokenOrErr(token, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const l = await readLine(Math.max(0, deadline - Date.now()));
+    if (l === null) return { r: 'timeout' };
+    if (l === token) return { r: 'ok' };
+    if (l === 'ERR' || l.startsWith('ERR ')) return { r: 'err', line: l };
+  }
+}
+async function drain(quietMs) { for (;;) { const l = await readLine(quietMs); if (l === null) break; } }
+
+// SAVEINFO -> { fw, dex, dexTotal, species, egg, name } | { err } | null (no answer in time).
+// other(line) sees every line that is not part of the answer; if it returns true, the wait ends at once (-> null).
+async function readInfo(timeoutMs, other) {
+  const deadline = Date.now() + timeoutMs;
+  let fw = null, info = null;
+  for (;;) {
+    const l = await readLine(Math.max(0, deadline - Date.now()));
+    if (l === null) return null;
+    if (l.startsWith('ERR ')) return { err: l };
+    let m;
+    if ((m = /^SAVE 1 (\d{1,3}\.\d{1,3})$/.exec(l))) { fw = m[1]; info = null; }
+    else if ((m = /^I (\d+) (\d+) (-?\d+) ([01]) ([ -~]{1,32})$/.exec(l))) info = { dex: +m[1], dexTotal: +m[2], species: +m[3], egg: m[4] === '1', name: m[5] };
+    else if (l === 'DONE' && fw && info) return Object.assign({ fw }, info);
+    else if (other && other(l)) return null;
+  }
+}
+
+// Asks the board who it is (SAVEINFO). Firmware before 7.11 ignores the command. A board that restarts when the port is opened does not
+// listen for a few seconds, and what is sent meanwhile can be lost - so the page asks again every T.info. Every firmware prints
+// "TamaPoke fw v<version>" as its first line when it starts: that line says the board is starting (ask again at once and wait up to
+// T.boot) or which firmware it runs (older than MIN_FW: no need to wait). A board that stays silent is reported as "no answer", never as "older".
+async function detectBoard() {
+  board = null; boardErr = null; fwOld = false; silent = false; bootFw = null; checkNote = '';
+  const t0 = Date.now();
+  let deadline = t0 + T.detect, ask = true, said = 0, announced = false;
+  const other = (l) => {
+    const m = BANNER.exec(l);
+    if (!m) { if (said < 4 && l.length <= 100 && /^[ -~]+$/.test(l)) { said++; log3('Board says: ' + l); } return false; }
+    bootFw = m[1]; ask = true;
+    if (!announced) { announced = true; log3('The board has just started (firmware ' + bootFw + ').'); }
+    if (vnum(bootFw) >= vnum(MIN_FW)) {
+      deadline = Math.min(Math.max(deadline, Date.now() + T.boot), t0 + T.detectMax);
+      if (!checkNote) { checkNote = 'the board is starting'; refresh(); }
+    }
+    return true;
+  };
+  lineBuf = '';
+  while (!board && !(bootFw && vnum(bootFw) < vnum(MIN_FW))) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    if (ask) { ask = false; await writer.write(enc.encode('SAVEINFO\n')); }
+    const r = await readInfo(Math.min(T.info, left), other);
+    if (r && r.err) { boardErr = r.err; await sleep(Math.min(T.info, Math.max(0, deadline - Date.now()))); ask = true; }
+    else if (r) { board = r; boardErr = null; }
+    else ask = true;   // no answer yet, or the board has just started: ask again
+  }
+  checkNote = '';
+  if (board) { await drain(250); log3('Board: firmware ' + board.fw + ', Pokédex ' + dexText(board) + ', active: ' + activeText(board)); }
+  else if (boardErr) log3('The board answered SAVEINFO with an error: ' + boardErr);
+  else if (bootFw && vnum(bootFw) < vnum(MIN_FW)) { fwOld = true; log3('The board runs firmware ' + bootFw + ', older than ' + MIN_FW + '.'); }
+  else { silent = true; log3('No answer to SAVEINFO after ' + Math.round((Date.now() - t0) / 1000) + ' s. The board may still be starting, may run a firmware older than ' + MIN_FW + ', or may not be the board you meant.'); }
+}
+
+// SAVEGET -> { ok:true, file } | { ok:false, why, err?, retry? }
+async function readSave() {
+  lineBuf = '';
+  await writer.write(enc.encode('SAVEGET\n'));
+  const t0 = Date.now();
+  let lines = [], end = null;
+  for (;;) {
+    const l = await readLine(lines.length ? T.getLine : T.getFirst);
+    if (l === null || Date.now() - t0 > T.getAll) return { ok: false, why: 'The board stopped answering.', retry: true };
+    if (l.startsWith('ERR ')) return { ok: false, err: l };
+    const m = /^END ([0-9a-fA-F]{8})$/.exec(l);
+    if (m) { end = m[1].toLowerCase(); break; }
+    if (/^SAVE 1 \d{1,3}\.\d{1,3}$/.test(l)) lines = [l];                                   // (a late answer of an earlier command is dropped here)
+    else if (lines.length && (/^I \d+ \d+ -?\d+ [01] [ -~]{1,32}$/.test(l) || /^K [A-Za-z0-9_]{1,15} [a-z0-9]{1,8} \S+$/.test(l))) lines.push(l);
+    // anything else is noise (boot messages ...) and ignored
+  }
+  const hm = /^SAVE 1 (\d{1,3}\.\d{1,3})$/.exec(lines[0] || '');
+  const im = /^I (\d+) (\d+) (-?\d+) ([01]) ([ -~]{1,32})$/.exec(lines[1] || '');
+  if (!hm || !im || lines.length < 3) return { ok: false, why: 'The answer of the board was incomplete.', retry: true };
+  const crc = linesCrc(lines);
+  if (crc !== end) return { ok: false, why: 'The data arrived damaged (checksum).', retry: true };
+  const file = { format: FORMAT, formatVersion: 1, firmware: hm[1], created: new Date().toISOString(),
+    info: { dex: +im[1], dexTotal: +im[2], species: +im[3], name: im[5], egg: im[4] === '1' },
+    entries: lines.slice(2).map((l) => { const p = l.split(' '); return { k: p[1], t: p[2], v: p[3] }; }), crc32: crc };
+  if (validateFile(JSON.parse(fileText(file))).kind !== 'ok') return { ok: false, why: 'The save of the board is in a format this page does not understand.' };
+  return { ok: true, file };
+}
+async function readSaveRetry() {
+  let r = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    r = await readSave();
+    if (r.ok || !r.retry) break;
+    log3('Reading the save failed (' + r.why + ') - trying once more.');
+  }
+  return r;
+}
+
+// SAVEPUT: sends the file; the board checks everything, writes, verifies and restarts. -> { ok:true } | { ok:false, err? | why, sync? }
+async function sendSave(f) {
+  const text = linesText(buildLines(f));
+  const data = enc.encode(text + 'END ' + hex8(crc32(enc.encode(text))) + '\n');
+  lineBuf = '';
+  await writer.write(enc.encode('SAVEPUT ' + data.length + '\n'));
+  let r = await waitTokenOrErr('OK', T.start);
+  if (r.r === 'err') return { ok: false, err: r.line };
+  if (r.r !== 'ok') return { ok: false, why: 'The board did not answer.', sync: true };
+  for (let i = 0; i < data.length; i += 2048) {
+    await writer.write(data.slice(i, i + 2048));
+    r = await waitTokenOrErr('#', T.ack);
+    if (r.r === 'err') return { ok: false, err: r.line };
+    if (r.r !== 'ok') return { ok: false, why: 'The transfer stalled.', sync: true };
+  }
+  expectDrop = true;   // after DONE the board restarts and the USB connection goes away
+  r = await waitTokenOrErr('DONE', T.done);
+  if (r.r === 'ok') return { ok: true };
+  expectDrop = false;
+  if (r.r === 'err') return { ok: false, err: r.line };
+  return { ok: false, why: 'The board did not confirm.', sync: true };
+}
+
+function errText(line) {
+  const m = /^ERR (\w+)(?: (.{0,40}))?$/.exec(line || '') || [];
+  const code = m[1] || '', d = m[2] || '';
+  const none = ' Nothing was changed.';
+  switch (code) {
+    case 'NEWER': return 'This backup was made with a newer program version (' + d + ') than the one on the board. A save must not go onto an older program version. Update the board first (step 1).' + none;
+    case 'CRC': case 'FORMAT': case 'VALUE': case 'KEY': case 'TYPE': case 'DUP': case 'MISSING':
+      return 'The board did not accept this file (' + code + (d ? ' ' + d : '') + '). It looks damaged or does not fit this program version.' + none;
+    case 'SIZE': return 'The board cannot handle this save: unexpected size' + (d ? ' (' + d + ')' : '') + '.' + none;
+    case 'MEM': return 'The board ran out of memory.' + none + ' Switch it off and on (PWR), press Connect board and try again.';
+    case 'TIMEOUT': return 'The board did not receive the whole file in time.' + none + ' Try again.';
+    case 'NVS': return 'The board could not open its save memory.' + none + ' Switch it off and on (PWR), press Connect board and try again.';
+    case 'WRITE': return 'Writing to the board failed (' + d + '). The previous save was put back. Try again; if it keeps failing, switch the board off and on first.';
+    case 'ROLLBACK': return 'Writing to the board failed, and the previous save could only be put back in part. Keep the board switched on for a few minutes so it can save again, then press Connect board and make a new backup.';
+    default: return 'The board answered with an error (' + line + ').';
+  }
+}
+const isGone = (e) => /closed|lost|disconnect|network|device|stream/i.test(String((e && e.message) || e));
+
+// ---- actions
+async function doBackup() {
+  if (busy || !connected || !board || fwOld) return;
+  busy = true; bkMsg = { text: 'Reading the save from the board …' }; refresh();
+  try {
+    const r = await readSaveRetry();
+    if (!r.ok) { bkMsg = { text: (r.err ? errText(r.err) : r.why) + ' Nothing was saved.', cls: 'bad' }; log3('Backup failed: ' + (r.err || r.why)); return; }
+    const f = r.file, name = backupName(f.firmware, new Date());
+    download(name, fileText(f));
+    lastBackup = { name, file: f };
+    bkMsg = { text: '✓ Backup saved to your computer.', cls: 'ok' };
+    log3('Backup: ' + name + ' (' + f.entries.length + ' values, ' + dexText(f.info) + ', ' + activeText(f.info) + ').');
+  } catch (e) {
+    bkMsg = { text: 'The connection to the board was lost. Switch the board on (PWR), press Connect board and try again.', cls: 'bad' };
+    log3('Backup failed: ' + e.message);
+    if (isGone(e)) connectionLost(e.message);
+  } finally { busy = false; refresh(); }
+}
+
+async function openBackup(file) {
+  rs = 'idle'; rsMsg = null; rsCopy = null;
+  let bad = null, f = null;
+  try {
+    if (file.size > 2 * 1024 * 1024) bad = 'foreign';
+    else { const o = JSON.parse(await file.text()); const v = validateFile(o); if (v.kind === 'ok') f = o; else bad = v.kind; }
+  } catch (e) { bad = 'foreign'; }
+  openedFile = { name: file.name, f, bad };
+  log3('Opened ' + file.name + (f ? ': ' + dexText(f.info) + ', ' + activeText(f.info) + ', made with ' + f.firmware + '.' : ': not usable (' + bad + ').'));
+  refresh();
+}
+
+async function doRestore() {
+  if (busy || !boardReady() || !openedFile || !openedFile.f) return;
+  const f = openedFile.f;
+  if (vnum(f.firmware) > vnum(board.fw)) return;
+  busy = true; rs = 'busy'; rsMsg = { text: safety ? 'Saving a copy of the board\'s current save first …' : 'Sending the save to the board …' }; rsCopy = null; refresh();
+  try {
+    if (safety) {
+      const r = await readSaveRetry();
+      if (!r.ok) {
+        rs = 'confirm';
+        rsMsg = { text: 'Stopped before anything was changed: the copy of the current save could not be made (' + (r.err ? errText(r.err).replace(' Nothing was changed.', '') : r.why) + '). Try again, or untick the copy to go on without it.', cls: 'bad' };
+        return;
+      }
+      rsCopy = backupName(r.file.firmware, new Date(), '_before-restore');
+      download(rsCopy, fileText(r.file));
+      log3('Copy of the previous save: ' + rsCopy);
+      rsMsg = { text: 'Sending the save to the board …' }; refresh();
+    }
+    const r = await sendSave(f);
+    if (r.ok) {
+      rs = 'done'; rsMsg = null;
+      log3('Restored ' + openedFile.name + '. The board restarts.');
+      await closePort();   // the board restarts now; this page lets go of the port
+      return;
+    }
+    log3('Restore failed: ' + (r.err || r.why));
+    const msg = r.err ? errText(r.err) : r.why + ' Check the board, press Connect board and restore the file again to be sure.';
+    rs = 'confirm';
+    if (r.sync) { rsMsg = { text: msg + ' Re-synchronising with the board …', cls: 'bad' }; refresh(); await resync(); }
+    rsMsg = { text: msg, cls: 'bad' };
+  } catch (e) {
+    log3('Restore: ' + e.message);
+    if (rs !== 'done') {
+      rs = 'confirm';
+      rsMsg = { text: 'The connection to the board was lost during the restore. Switch the board on (PWR), press Connect board and restore this file again. It can be restored as often as you like.', cls: 'bad' };
+      if (isGone(e)) connectionLost(e.message);
+    }
+  } finally { expectDrop = false; busy = false; refresh(); }
+}
+
+// ---- drawing step 3
+function boardReady() { return connected && !checking && !!board && !fwOld; }
+function connText() {
+  if (!connected) return 'Not connected.';
+  if (checking) return 'Connected · ' + (checkNote || 'checking the firmware') + ' …';
+  if (fwOld) return 'Connected · firmware ' + bootFw + ' is older than ' + MIN_FW;
+  if (board) return 'Connected · firmware ' + board.fw;
+  if (boardErr) return 'Connected · the board did not answer correctly';
+  if (silent) return 'Connected · no answer from the board';
+  return 'Connected.';
+}
+// rows: arrays of cells (first cell = label). opts.header: the first row is a header; opts.bad = [row, col]: that cell is shown in red
+function infoTable(rows, opts) {
+  const o = opts || {};
+  const g = h('div', { class: 'tbl' });
+  g.style.gridTemplateColumns = '9.5rem' + ' 1fr'.repeat(rows[0].length - 1);
+  rows.forEach((r, ri) => r.forEach((c, ci) => {
+    const cls = (o.header && ri === 0) ? 'h' : (ci === 0 ? 'l' : ((o.bad && o.bad[0] === ri && o.bad[1] === ci) ? 'v bad' : 'v'));
+    g.append(h('div', { class: cls }, c));
+  }));
+  return g;
+}
+
+function renderBackupCard() {
+  const host = $('bkCard');
+  host.replaceChildren();
+  if (!lastBackup) return;
+  const f = lastBackup.file;
+  host.append(
+    h('div', { class: 'file' },
+      h('div', { class: 'file-name' }, lastBackup.name),
+      h('div', { class: 'file-sub' }, 'Created ' + whenText(f.created)),
+      infoTable([['Pokédex', dexText(f.info)], ['Active Pokémon', activeText(f.info)], ['Firmware', f.firmware]])),
+    h('p', { class: 'note', style: 'margin-bottom:0' }, "The file is in your browser's download folder. Keep it somewhere safe."));
+}
+
+function renderRestore() {
+  const host = $('rsArea');
+  host.replaceChildren();
+  if (rs === 'done') {
+    host.append(h('div', { class: 'pack-status ok' }, '✓ Restored. The board is restarting …'));
+    if (rsCopy) host.append(h('p', { class: 'note', style: 'margin-bottom:0' }, 'Copy of the previous save: ' + rsCopy));
+    host.append(h('p', { class: 'note', style: 'margin-bottom:0' }, 'When the board is back on, press ', h('b', null, 'Connect board'), ' again. The restored save is a normal save: the pet continues exactly where it was in the backup.'));
+    return;
+  }
+  const o = openedFile;
+  if (!o) { host.append(h('div', { class: 'pack-status' }, 'No file opened yet.')); return; }
+  if (!o.f) {
+    const why = o.bad === 'foreign' ? "This isn't a TamaPoke backup file."
+      : o.bad === 'newerFormat' ? 'This backup was made with a newer version of this page. Reload the page (or open the newest installer) and try again.'
+      : "This file is damaged (its checksum doesn't match) or was edited, so it can't be used.";
+    host.append(h('div', { class: 'file' }, h('div', { class: 'file-name' }, o.name), h('div', { class: 'pack-status bad', style: 'margin-top:.3rem' }, '✗ ' + why)));
+    return;
+  }
+  const f = o.f, ready = boardReady();
+  const newer = ready && vnum(f.firmware) > vnum(board.fw);
+  const dexLess = ready && board.dex > f.info.dex;
+  const rows = ready
+    ? [['', 'In the file', 'On the board now'], ['Pokédex', dexText(f.info), dexText(board)], ['Active Pokémon', activeText(f.info), activeText(board)], ['Firmware', f.firmware, board.fw]]
+    : [['Pokédex', dexText(f.info)], ['Active Pokémon', activeText(f.info)], ['Firmware', f.firmware]];
+  host.append(h('div', { class: 'file' },
+    h('div', { class: 'file-head' }, h('div', { class: 'file-name' }, o.name), h('div', { class: 'badge-ok' }, '✓ File check OK')),
+    h('div', { class: 'file-sub' }, 'Created ' + whenText(f.created)),
+    infoTable(rows, { header: ready, bad: newer ? [3, 1] : null })));
+  if (!connected) host.append(h('p', { class: 'note', style: 'margin-bottom:0' }, 'Connect the board to compare this backup with the save on it, and to restore it.'));
+  else if (fwOld) host.append(h('p', { class: 'note', style: 'margin-bottom:0' }, 'The firmware on the board is older than ' + MIN_FW + '. Update it first (step 1), then restore.'));
+  else if (!ready) host.append(h('p', { class: 'note', style: 'margin-bottom:0' }, checking ? 'Checking the board …' : silent ? 'The board did not answer. Press Check again above (or Connect board).' : 'The board did not answer correctly. Press Connect board to try again.'));
+  if (dexLess) host.append(h('div', { class: 'warn', style: 'margin-bottom:0' }, h('span', { 'aria-hidden': 'true' }, '⚠️'),
+    h('div', null, 'The board has more Pokédex entries (' + board.dex + ') than this backup (' + f.info.dex + '). Restoring replaces them.')));
+  if (newer) host.append(h('div', { class: 'badbox', style: 'margin-bottom:0' }, h('span', { 'aria-hidden': 'true' }, '⛔'),
+    h('div', null, h('b', null, "Can't be restored. "), 'This backup was made with firmware ' + f.firmware + ', but the board runs ' + board.fw +
+      '. A save must not go onto an older program version. Update the board first (step 1), or open a backup made with ' + board.fw + ' or older.')));
+
+  if (rs === 'idle') {
+    host.append(h('div', { class: 'row', style: 'margin-top:.9rem' },
+      h('button', { class: 'main', id: 'askBtn', disabled: !ready || newer || busy, onclick: () => { rs = 'confirm'; rsMsg = null; refresh(); } }, '⬇️ Restore to the board…'),
+      h('button', { class: 'link', id: 'closeBtn', disabled: busy, onclick: () => { openedFile = null; rsMsg = null; refresh(); } }, 'close file')));
+  } else if (rs === 'confirm') {
+    const copyName = backupName(ready ? board.fw : f.firmware, new Date(), '_before-restore');
+    host.append(h('div', { class: 'confirm' },
+      h('div', { class: 'confirm-title' }, 'Replace the save on the board?'),
+      h('p', null, 'Your pet, Pokédex and settings on the board will be replaced by this backup. The table above shows what changes.'),
+      h('label', { class: 'chk' },
+        h('input', { type: 'checkbox', id: 'safetyBox', checked: safety, onchange: (e) => { safety = e.target.checked; refresh(); } }),
+        h('span', null, h('b', null, "Save a copy of the board's current save first"), ' (recommended)', h('br'), h('span', { class: 'note small' }, 'Saved as ' + copyName))),
+      h('p', { class: 'note' }, 'Afterwards the board restarts. The time since the backup is not caught up: your pet continues exactly where it was when you made the backup.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'main', id: 'goBtn', disabled: busy || !ready || newer, onclick: doRestore }, 'Restore now'),
+        h('button', { id: 'cancelBtn', disabled: busy, onclick: () => { rs = 'idle'; rsMsg = null; refresh(); } }, 'Cancel'))));
+  }
+  if (rsMsg) host.append(h('div', { class: 'pack-status' + (rsMsg.cls ? ' ' + rsMsg.cls : ''), id: 'rsMsg' }, rsMsg.text));
+}
+
+function renderStep3() {
+  $('conn3').textContent = connText();
+  $('connect3').textContent = connected ? '🔌 Reconnect board' : '🔌 Connect board';
+  $('connect3').disabled = !supported || busy;
+  $('fwold').style.display = (connected && fwOld) ? 'flex' : 'none';
+  $('fwoldv').textContent = bootFw || '';
+  $('noans').style.display = (connected && silent && !checking) ? 'flex' : 'none';
+  $('recheck').disabled = busy;
+  $('bkBtn').disabled = !boardReady() || busy;
+  $('openBtn').disabled = busy;
+  const st = $('bkStatus');
+  const t = bkMsg ? bkMsg : { text: boardReady() ? (lastBackup ? 'Last backup on this page:' : 'Nothing backed up yet.') : (connected ? (fwOld ? 'Needs firmware ' + MIN_FW + ' or newer.' : (checking ? 'Checking the board …' : (silent ? 'The board did not answer.' : 'The board did not answer correctly.'))) : 'Connect the board first.') };
+  st.textContent = t.text; st.className = 'pack-status' + (t.cls ? ' ' + t.cls : '');
+  renderBackupCard();
+  renderRestore();
+}
+
+$('connect3').onclick = () => doConnect('log3');
+$('recheck').onclick = () => recheck();
+$('bkBtn').onclick = doBackup;
+$('openBtn').onclick = () => { if (!busy) $('fileIn').click(); };
+$('fileIn').onchange = (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) openBackup(f); };
+
+// one connection serves step 2 (sprites) and step 3 (backup / restore); both "Connect board" buttons come here
+async function doConnect(logId) {
   if (busy) return;
+  const to = logId || 'log';
+  busy = true; refresh();
   try {
     if (port) await closePort();
     port = await navigator.serial.requestPort();
@@ -367,14 +899,28 @@ $('connect').onclick = async () => {
     reader = port.readable.getReader();
     writer = port.writable.getWriter();
     lineBuf = ''; pendingRead = null; connected = true;
-    log('Connected. Press the button of the pack you want to load.');
+    if (rs === 'done') { rs = 'idle'; openedFile = null; rsMsg = null; rsCopy = null; }
+    bkMsg = null; checking = true; refresh();
+    log(to === 'log3' ? 'Connected.' : 'Connected. Press the button of the pack you want to load.', to);
+    await detectBoard();
   } catch (e) {
-    log('Could not connect: ' + e.message);
+    log('Could not connect: ' + e.message, to);
     if (port && !connected) { try { await port.close(); } catch (x) {} port = null; }
-  }
-  refresh();
-};
-window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
+    else if (connected && isGone(e)) connectionLost(e.message);
+  } finally { checking = false; busy = false; refresh(); }
+}
+$('connect').onclick = () => doConnect('log');
+// "Check again": asks the board once more on the open connection (it may have been starting)
+async function recheck() {
+  if (busy || !connected) return;
+  busy = true; checking = true; refresh();
+  try { await detectBoard(); }
+  catch (e) {
+    log3('Could not ask the board: ' + e.message);
+    if (isGone(e)) connectionLost(e.message);
+  } finally { checking = false; busy = false; refresh(); }
+}
+window.addEventListener('beforeunload', (e) => { if (busy && !checking) { e.preventDefault(); e.returnValue = ''; } });
 
 buildRows();
 </script>
