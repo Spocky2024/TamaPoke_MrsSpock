@@ -18,14 +18,36 @@
 #define EVOLVE_ANIM_MS 5200UL              // animacion de evolucion (mas larga = mas epica)
 #define CEREMONY_MS 10000UL                // duracion de la despedida en pantalla
 #define FAREWELL_AGE_MIN (3UL * 24 * 60)   // se despide a los 3 dias de juego (en forma final)
+#define AGE_RECORD_MIN_DAYS 3              // seit 6.94: erste Meldung "Pokemon-Alter" beim Alters-Rekord ab 3 Tagen
 #define RUNAWAY_TICKS 60                   // se escapa tras 1 h con TODO a cero
+// seit 7.13: Weglauf-Wurf bei jedem Pflegefehler (Pet::applyCareMiss): ab dem RUN_FROM_MISTAKE-ten Pflegefehler des laufenden Pokemon
+// RUN_CHANCE_START % beim ersten Wurf, +RUN_CHANCE_STEP % je weiterem Fehler, hoechstens RUN_CHANCE_CAP % (bis 7.12: ab dem 6., 10 % + 10 % je weiterem, Deckel 50 %)
+#define RUN_FROM_MISTAKE 3
+#define RUN_CHANCE_START 2
+#define RUN_CHANCE_STEP 3
+#define RUN_CHANCE_CAP 40
 #define POOP_SLOTS 5  // seit 6.77: Haeufchen-Fenster 6-11, 11-14, 14-17, 17-20, 20-21:45 Uhr (vorher 4: 8-11 ... 17-20)
-#define POOP_HYG_AWAKE 5  // seit 6.75: Hygiene-Abzug je Haeufchen alle 20 Min., wach/normal (vorher 10)
+#define POOP_HYG_AWAKE 3  // seit 6.79: Hygiene-Abzug je Haeufchen alle 20 Min., wach/normal (6.75: 5, vorher 10)
+#define FIGHT_PERCENT 20          // Chance auf Streit beim Bluetooth-Treffen. MUSS 20 bleiben: beide Geraete entscheiden getrennt aus
+                                  // derselben Zufallszahl, ein anderer Wert waere mit aelteren Staenden (20 %) uneinig (seit 6.81 wieder 20, war in 6.79/6.80 10)
+#define FIGHT_KEEP_NUM 3          // seit 6.81: nach einem Streit bleiben 3/4 der vier Grundwerte (vorher 1/2)
+#define FIGHT_KEEP_DEN 4
+#define FIGHT_BONUS_POINTS 10     // seit 6.79: Kampfpunkte (ATK/DEF/SPD, zufaellig) nach einem Streit
+#define WEIGHT_THIN_MAX 33        // Gewichtsstufe "flink" (Anzeige), normal bis 66 (OVERWEIGHT_FROM - 1)
+#define FAV_EGG_PERCENT 20  // seit 6.91: 20 % Chance pro neuem Ei auf ein Favoriten-Pokemon (6.79: 25, 6.67: 15)
+#define FAV_PITY_MISSES 6   // seit 7.00: nach so vielen Eiern in Folge OHNE Favorit ist das naechste Ei sicher ein Favorit (Absicherung gegen Pechstraehnen)
 #define POOP_HYG_TRIP 3   // seit 6.75: dasselbe im Schrittzaehler-Ausflug (vorher 5)
-#define POOP_HYG_SLEEP 1  // seit 6.76: dasselbe im Schlaf (vorher 10)
-#define BERRY_LOVE_MEDAL 20  // seit 6.74: Lieblingsbeeren fuer die Medaille "Beeren-Liebe" (vorher 30)
+#define POOP_HYG_SLEEP 2  // seit 6.84: -2 je Haeufchen im Schlaf (alle 30 Min.); 6.79: 1; 6.76: 10
+#define POOP_HYG_NEW 10   // seit 7.01: Hygiene -10 in dem Moment, in dem ein neues Haeufchen erscheint (zusaetzlich zum Abzug alle 30 Min.)
+#define HYG_PERIOD_MIN 30 // seit 6.84: Takt des Hygiene-Abzugs in Minuten (vorher 20)
+#define GLITTER_SURE_FIGHTS 3 // seit 7.09: die ersten so vielen Kaempfe MIT Glitzer-Bonus sind sicher (6.99-7.08: nach dem dritten war das Glitzern immer beendet)
+#define GLITTER_END_PCT 40     // seit 7.09: nach jedem Kampf mit Bonus ab dem dritten endet das Glitzern mit dieser Wahrscheinlichkeit in % (im Mittel 3 + 60/40 = 4,5 Kaempfe)
+#define GLITTER_MIN_HYG 99 // seit 6.85: Glitzern endet, sobald die Hygiene auf 98 sinkt (6.84: schon bei 99)
+#define BERRY_LOVE_MEDAL 10  // seit 6.90: 10 Lieblingsbeeren fuer die Medaille "Beeren-Liebe" (6.74: 20, vorher 30)
 #define TRIP_SOLO_MAX_SEC 3660UL             // laengste Dauer eines Pokemon-Ausflugs (60 Min.) + 60 s Spielraum
 #define OVERWEIGHT_FROM 67                 // > este peso: "thick"/"dick", energia cae mas rapido
+#define PERFECT_DAY_MAX_CYCLE_S (30UL * 3600UL)  // seit 7.05: ein "Toller Tag"-Zyklus (Aufwachen bis Aufwachen) dauert 22 bis 26 h; ein laufender Zyklus, der aelter als 30 h ist oder in der Zukunft beginnt, ist kein sauberer Tageszyklus mehr und wird verworfen
+#define STAT_RED_BELOW 25                  // seit 7.03: "roter Balkenbereich" = ein Grundwert unter 25 (rote Balken, Beduerfnis-Meldung, traurige Mimik, Schmollen/Entwicklung gesperrt, keine Herzen)
 
 // ceremonias de fin de ciclo
 enum : uint8_t { CER_NONE = 0, CER_FAREWELL, CER_RUNAWAY, CER_RELEASE };
@@ -73,6 +95,9 @@ public:
   int16_t speciesId = -1;      // numero de Pokedex (1-151), -1 = huevo
   int16_t prevSpeciesId = -1;  // para la animacion de evolucion
   uint8_t careMistakes = 0;   // descuidos: cada uno retrasa la evolucion 1 nivel
+  // seit 7.01: Verspaetung der letzten Entwicklung in Leveln (NVS "evolate"). Wird eine Entwicklung spaeter als moeglich ausgefuehrt, bleibt der
+  // Abstand zur naechsten Entwicklung erhalten: Schwelle = Tabellen-Level + Pflegefehler + evoLate (siehe evoNeededLevel()). Neues Ei/Schluepfen: 0
+  uint8_t evoLate = 0;
   uint32_t weightGreenSinceEpoch = 0;  // "Top Form": 0 = no esta en verde
                                          // ahora mismo; si no, desde cuando
                                          // lleva ininterrumpido en verde
@@ -82,11 +107,16 @@ public:
   // que se vigila el valor directamente). perfectDayClean tambien decide
   // el tachado visual: tachado en cuanto se pone en falso, sea de dia o de
   // noche
+  // seit 7.04: Grenze nicht mehr <= 10, sondern < 25 (STAT_RED_BELOW, roter Balkenbereich): im ganzen Zyklus darf kein Balken je rot werden.
+  // Der Pflegefehler (applyCareMiss) bleibt davon unberuehrt bei <= 10
+  // seit 7.05: entwertet wird der Zyklus ausserdem, sobald das Pokemon schlaeft UND das Licht an ist (Albtraeume, Meldung "Albtraeume...");
+  // die Pruefung laeuft in JEDER Minute, auch im Schlaf (live und offline), damit jedes Aufwachen erkannt wird -- auch wenn das Pokemon
+  // von selbst eingeschlafen ist (bis 7.04 wurde dann nichts vergeben und der Zyklus nie neu gestartet)
   uint32_t perfectDayCycleStart = 0;  // 0 = aun no hubo ningun despertar
                                         // (un huevo recien nacido no cuenta
                                         // el tiempo hasta el primer despertar)
   bool perfectDayClean = true;        // el ciclo ACTUAL sigue sin ningun
-                                        // valor <=10 hasta ahora
+                                        // valor <25 hasta ahora (seit 7.04; bis 7.03: <=10)
   bool perfectDayWasSleeping = false;  // para detectar la transicion
                                          // dormido->despierto (un despertar)
   bool perfectDayManualClock = false;  // nur waehrend applyClock(): ein durch die
@@ -124,7 +154,7 @@ public:
   int16_t visitPartnerDex = 0;
   uint8_t visitPartnerFullness = 0, visitPartnerJoy = 0, visitPartnerEnergy = 0, visitPartnerHygiene = 0;
   bool visitPartnerWasNew = false;  // fuer die Begegnungs-Anzeige ("NEU")
-  bool visitFighting = false;       // Streit statt Spielen (20%, ausser bei Beeren-Geschenk)
+  bool visitFighting = false;       // Streit statt Spielen (FIGHT_PERCENT, ausser bei Beeren-Geschenk)
   int8_t visitBerryDelta = 0;       // +1 = Beere geschenkt bekommen, -1 = verschenkt, 0 = keine
 
   uint32_t tripSoloEndEpoch = 0;  // "Pokemon-Ausflug" (mandar al bicho solo):
@@ -140,6 +170,7 @@ public:
                                      // RTC-Zeit); beim manuellen Uhrverstellen mit Restzeit mitverschoben
   bool everSoloEvent1 = false;    // alternativa para "Rendezvous"
   bool everSoloEvent5 = false;    // alternativa para "Vagabund"
+  bool everSoloEvent6 = false;    // seit 6.79: alternativa para "Beeren-Liebe" (Ausflug-Ereignis 6: Busch mit Beeren)
   bool stepsThisInterval = false;  // se puso a true si hubo pasos desde la
                                      // ultima vez que se decidio si baja la
                                      // alegria; TamaPoke.ino lo activa
@@ -224,6 +255,7 @@ public:
   int16_t favorites[3] = { 1, 4, 7 };  // 3 favoritos para la portada del
                                           // pokedex y para el sorteo de huevo
   uint8_t lastPokedexTier = 1;  // ultima etapa avisada (para no repetir el banner)
+  uint8_t favMiss = 0;          // seit 7.00: Eier in Folge ohne Favorit (NVS "favmiss"); bei FAV_PITY_MISSES ist das naechste Ei ein Favorit
   // racha de cuidado diario (del jugador: persiste entre crianzas)
   uint16_t streak = 0, bestStreak = 0;
   uint8_t petStreak = 0;  // igual que streak, pero solo del bicho actual (para
@@ -243,15 +275,16 @@ public:
   uint16_t medals = 0, totalMedals = 0;
   // cola de celebraciones (medallas + hitos), se consume una a una en la
   // pantalla principal: kind 0=medalla (value=bit), 1=hito de pasos
-  // (value=100000,200000...), 2=record de racha (value=dias)
+  // (value=100000,200000...), 2=record de racha (value=dias), 3=etapa del pokedex,
+  // 4=record de edad del pokemon (value=dias, seit 6.94)
   static const uint8_t ACHV_QUEUE_SIZE = 8;
   uint8_t achvKind[ACHV_QUEUE_SIZE] = { 0 };
   uint32_t achvValue[ACHV_QUEUE_SIZE] = { 0 };
   uint8_t achvCount = 0;
   void pushAchievement(uint8_t kind, uint32_t value) {
-    if (kind == 2) {  // record de racha: actualiza la ya en cola en vez de amontonar
+    if (kind == 2 || kind == 4) {  // record de racha / de edad: actualiza la ya en cola en vez de amontonar
       for (uint8_t i = 0; i < achvCount; i++) {
-        if (achvKind[i] == 2) { achvValue[i] = value; return; }
+        if (achvKind[i] == kind) { achvValue[i] = value; return; }
       }
     }
     if (achvCount >= ACHV_QUEUE_SIZE) return;  // cola llena: se pierde (muy raro)
@@ -300,6 +333,12 @@ public:
     return !isEgg() && (speciesId % 3) == color;  // gusto oculto por especie
   }
   uint8_t playResult(uint8_t score);  // recompensa del minijuego (entrena VEL); devuelve el aumento real aplicado
+  void resetCooldowns();  // seit 6.80: Beere/Baden/Streicheln/Nickerchen-Sperre + Gewicht-100-Zaehler loeschen (neues Ei, Schluepfen)
+  uint8_t fightBonus(uint8_t &which);  // auch fuer Ausflug-Ereignis 2 und 4 (seit 6.81)
+  void meetingBond() { addBond(1); }   // seit 6.84/6.86: friedliches Treffen (ohne Streit) +1 Bindung; addBond() ist privat, daher dieser oeffentliche Zugang
+  uint8_t sleepHungerMin() const;   // seit 6.81: Hunger im Schlaf -1 alle 20/15/10 Min. je nach Gewicht
+  uint8_t awakeHungerMin() const;   // seit 6.81: Hunger wach -1 alle 12/8 Min. je nach Gewicht
+  uint8_t sleepJoyMin() const;      // seit 6.81: Freude im Schlaf -1 alle (25 - Pflegefehler) Min., mindestens 1  // seit 6.79: Streit-Belohnung +10 auf zufaelligen Kampfwert
   uint8_t trainStrength(uint16_t hits);  // saco de entrenamiento (entrena FUE)
   uint8_t battleResult(bool won, int16_t oppDex, uint8_t blockedHits);  // recompensa/castigo tras un
                                                   // combate; victoria cuenta
@@ -334,7 +373,7 @@ public:
   }
   SleepAction sleepTap();  // toca la zona de dormir: decide luz/nap segun hora+estado
   void confirmSleep() {    // nach "Ja" auf die 20-22h-Bestaetigungsfrage
-    sleeping = true;
+    if (!sleeping) { sleeping = true; sleepStartMiss(lastSeenEpoch); }   // seit 7.01: Haeufchen beim Schlafenlegen = Pflegefehler
     lightsOut = true;
     checkPerfectDayCycle(lastSeenEpoch);
     save();
@@ -376,6 +415,9 @@ public:
     uint32_t left = evolveUntil > n ? evolveUntil - n : 0;
     return 1.0f - (float)left / (float)EVOLVE_ANIM_MS;
   }
+  // seit 7.01: Level, ab dem die naechste Entwicklung moeglich ist = Tabellen-Level + Pflegefehler + Verspaetung der vorigen Entwicklung (evoLate).
+  // 0, wenn es nichts zu entwickeln gibt (Ei, Endform). Kann ueber 255 liegen (dann nie erreichbar)
+  uint16_t evoNeededLevel() const;
   bool canEvolveNow() const;  // condiciones de evolucion cumplidas (lista)
   void evolve();              // dispara la transformacion (la llama un toque del usuario)
   bool canFarewellNow() const;  // forma final + 7 dias: lista para despedirse (boton)
@@ -385,10 +427,33 @@ public:
                                     // zur Uhr wischen
   // el usuario decide en un dialogo; "mantener/quedaros" pospone y re-ofrece luego
   bool wantEvolveButton() const { return canEvolveNow() && !evoDeclinedOnce && !canRunawayNow(); }
-  bool wantFarewellButton() const { return canFarewellNow() && ageMinutes >= farDeclinedAge && !canRunawayNow(); }
+  // seit 6.82: Die Verabschiedung wird nur EINMAL angeboten (goldener Knopf im Hauptbildschirm). Wer ablehnt, findet
+  // sie danach als Button "Verabschieden" auf der Fortschrittsseite (wie bei der Entwicklung); keine Wiederholung nach einem Tag mehr
+  bool wantFarewellButton() const { return canFarewellNow() && !farDeclinedOnce && !canRunawayNow(); }
   void declineEvolve() { evoDeclinedLv = level(); evoDeclinedOnce = true; }  // no se reofrece mas solo
-  void declineFarewell() { farDeclinedAge = ageMinutes + 1440; } // re-ofrece dentro de 1 dia
-  uint32_t farDeclinedAgeValue() const { return farDeclinedAge; }  // nur lesen (Diagnose-Befehl FAREWELL)
+  void declineFarewell() { farDeclinedOnce = true; requestSave(); }  // seit 6.82: einmalig, kein erneutes Anbieten
+  bool farDeclinedOnceValue() const { return farDeclinedOnce; }      // nur lesen (Diagnose-Befehl FAREWELL, Fortschrittsseite)
+  // seit 6.82: Alters-Rekord in Tagen (hoechstes Alter, das ein Pokemon je erreicht hat), erste Statusseite
+  uint16_t bestAgeDaysNow() const;
+  // seit 6.84: Glitzern nach dem Putzen. glitterOn wird beim Putzen mit Hygiene >= 90 vorher gesetzt (dann 100). Es gilt, bis ein Haeufchen
+  // erscheint oder die Hygiene auf 98 sinkt (seit 6.85; in 6.84 schon bei 99), also solange sie mindestens GLITTER_MIN_HYG (99) ist;
+  // danach wird das Merkmal geloescht (updateGlitter in tick/syncClock)
+  bool glittering() const { return glitterOn && hygiene >= GLITTER_MIN_HYG && poops == 0; }
+  void updateGlitter() { if (glitterOn && !(hygiene >= GLITTER_MIN_HYG && poops == 0)) { glitterOn = false; glitterFights = 0; } }
+  // seit 6.99: wird beim Kampfstart aufgerufen, wenn der Kampf MIT Glitzer-Bonus beginnt (der laufende Kampf hat den Bonus in jedem Fall).
+  // seit 7.09: die ersten GLITTER_SURE_FIGHTS (3) Kaempfe mit Bonus sind sicher; nach jedem Kampf ab dem dritten endet das Glitzern mit
+  // GLITTER_END_PCT (40) % Wahrscheinlichkeit, sonst gibt es den naechsten Kampf mit Bonus (6.99-7.08: nach dem dritten immer beendet). Im Mittel
+  // 3 + 0,6/0,4 = 4,5 Kaempfe mit Bonus. Ein neues Glitzern entsteht nur durch Putzen (clean() setzt den Zaehler zurueck)
+  void glitterFightUsed() {
+    if (!glitterOn) return;
+    if (glitterFights < 255) glitterFights++;
+    if (glitterFights >= GLITTER_SURE_FIGHTS && random(100) < GLITTER_END_PCT) { glitterOn = false; glitterFights = 0; }
+    requestSave();
+  }
+  uint8_t glitterFightsValue() const { return glitterFights; }  // nur lesen (Tests, Diagnose)
+  void markRunReady() { if (neglectTicks >= RUNAWAY_TICKS && runReadyAgeMin == 0 && !isEgg()) runReadyAgeMin = ageMinutes ? ageMinutes : 1; }
+  uint32_t recordAgeMin() const { return (runReadyAgeMin && runReadyAgeMin < ageMinutes) ? runReadyAgeMin : ageMinutes; }
+  void updateAgeRecord(bool announce = true);   // seit 6.94: announce -> Banner "Pokemon-Alter" ab AGE_RECORD_MIN_DAYS
   // primera partida: el jugador elige inicial (Bulbasaur/Charmander/Squirtle)
   bool awaitingStarter() const { return starterPick; }
   void chooseStarter(int16_t dex) { eggTarget = dex; starterPick = false; save(); }
@@ -410,8 +475,12 @@ public:
   uint16_t registeredCount() const;
   bool lineHasUnregistered(int16_t base) const;
   uint8_t eggRarity() const;       // rareza del huevo actual (sin revelar especie)
-  int16_t pickEggSpecies();        // publica para poder simular tiradas (EGGS)
+  int16_t eggDex() const { return eggTarget; }  // seit 6.88: bereits ausgewuerfelte Art des Eis (fuer die Landschaft; nicht anzeigen!)
+  int16_t pickEggSpecies();        // publica para poder simular tiradas (EGGS); seit 7.00 zaehlt sie die Eier ohne Favorit (favMiss)
+  uint8_t favMissCount() const { return favMiss; }       // seit 7.00: Eier in Folge ohne Favorit (Tests, EGGS-Simulation)
+  void setFavMissCount(uint8_t n) { favMiss = n; }       // seit 7.00: nur fuer die EGGS-Simulation (Zaehler danach zurueckstellen)
   uint8_t lowestStat() const { return min(min(fullness, joy), min(energy, hygiene)); }
+  bool anyStatRed() const { return lowestStat() < STAT_RED_BELOW; }   // seit 7.03: mindestens ein Grundwert im roten Balkenbereich (< 25)
   PetMood mood() const;
   // progreso de la ceremonia de despedida/escapada, 0..1 (para animarla)
   float ceremonyT() const {
@@ -424,6 +493,18 @@ public:
   // racha / vinculo / medallas / nombre
   void rename(const char *name);
   bool hasMedal(uint16_t m) const { return medals & m; }
+  // seit 6.97: Voraussetzungen der drei Medaillen, die ein Ausflug-Ereignis freischalten kann (gemeinsam mit checkMedals genutzt)
+  bool condVagabund() const { return (bigTripDone && stepsSinceHatch >= 10000) || everSoloEvent5; }
+  bool condRendezvous() const { return everGot2BerriesOneTrip || everSoloEvent1; }
+  bool condBeerenLiebe() const { return berryLovedCount >= BERRY_LOVE_MEDAL || everSoloEvent6; }
+  // seit 6.97: true, wenn das Ausflug-Ereignis ev (0, 4 oder 5) die Medaille noch freischalten wuerde -- die Medaille fehlt
+  // und ihre andere Bedingung (Schrittzaehler-Ausflug, Lieblingsbeeren) ist auch noch nicht erfuellt
+  bool soloEventMedalOpen(uint8_t ev) const {
+    if (ev == 0) return !(medals & MED_LV25) && !condRendezvous();
+    if (ev == 4) return !(medals & MED_LV10) && !condVagabund();
+    if (ev == 5) return !(medals & MED_BERRY) && !condBeerenLiebe();
+    return false;
+  }
   int careBonus() const;  // mejora del huevo por racha + vinculo
 
   // guardado periodico diferido: tick() marca pendiente y el loop lo vuelca
@@ -464,9 +545,16 @@ private:
                                    // no vuelve a aparecer -- solo se puede
                                    // evolucionar ya tocando el aviso verde
                                    // en la cuarta pagina de estado
-  uint32_t farDeclinedAge = 0;  // "quedaros juntos": no ofrecer despedida hasta esta edad
+  bool farDeclinedOnce = false;  // seit 6.82: "Zusammen bleiben" gewaehlt -> Abschied nur noch ueber den Button der Fortschrittsseite
+  uint16_t bestAgeDays = 0;      // seit 6.82: Alters-Rekord in Tagen (bleibt ueber alle Pokemon)
+  bool glitterOn = false;        // seit 6.84: Glitzer-Merkmal (siehe glittering())
+  uint8_t glitterFights = 0;     // seit 6.99: Kaempfe mit Glitzer-Bonus seit Beginn des aktuellen Glitzerns (NVS "glfight")
   bool starterPick = false;     // primera partida: esperando que el jugador elija inicial
   uint8_t neglectTicks = 0;
+  // seit 6.95: Alter (in Minuten) in dem Moment, in dem das Pokemon weglaufbereit wurde (neglectTicks == RUNAWAY_TICKS, ein
+  // Einwegschalter); 0 = (noch) nicht gesetzt. Das echte Alter laeuft weiter (Level, Takte), aber fuer den Alters-Rekord und
+  // die Meldung "Pokemon-Alter" zaehlt nur dieser Wert: ein Pokemon, das ohnehin weggelaufen waere, sammelt keine Rekord-Tage.
+  uint32_t runReadyAgeMin = 0;
   uint16_t goodTicks = 0;  // racha bien cuidado: forja la DEF
   uint32_t ceremonyUntil = 0;
   uint8_t bondThisHour = 0;    // tope por hora de subida de vinculo
@@ -487,6 +575,15 @@ private:
 
   uint32_t today() const { return lastSeenEpoch ? lastSeenEpoch / 86400 : 0; }
   void reconcileSleepState();  // corrige wach/durmiendo tras un salto de hora
+  // seit 7.01: gemeinsamer Pflegefehler (vorher dreimal gleich im Code: tick, Offline-Nachrechnen, Nachtrag beim Aufwachen)
+  void applyCareMiss(uint32_t epoch);
+  // seit 7.01: Pflegefehler beim ECHTEN Einschlafen (freiwillig 20-22 Uhr, automatisch ab 22 Uhr; live und beim Nachrechnen; kein Nickerchen),
+  // wenn mindestens ein Haeufchen liegt: genau einer pro Einschlafen, unabhaengig vom Abklingen. Nicht bei manueller Uhr-Einstellung
+  void sleepStartMiss(uint32_t epoch);
+  // seit 7.01: Pflegefehler SOFORT (jeden Frame aus update()), sobald ein Wert <= 10 ist -- auch wenn ein Ereignis ihn zwischen zwei Minuten-Takten
+  // dorthin gebracht hat (Ausflug-Ereignis, Streit, Kampf, Spiel ...). Nur wach; mit Abklingen wie der Minuten-Takt.
+  // seit 7.04: entwertet hier ausserdem "Toller Tag", sobald ein Wert unter 25 liegt (roter Balken); der Pflegefehler bleibt bei <= 10
+  void checkCareMissNow();
   void registerCare();   // primer cuidado del dia: racha + vinculo
   void addBond(uint8_t amt);
   void checkMedals();
@@ -497,6 +594,8 @@ private:
   void checkPerfectDayCycle(uint32_t epoch);  // "Toller Tag" v2: vigila el
                                                 // valor mas bajo en CADA
                                                 // minuto y detecta despertares
+                                                // (seit 7.04: Grenze < 25 statt <= 10;
+                                                // seit 7.05: auch nachts jede Minute, Albtraum entwertet)
   void checkFinalForm12h(uint32_t epoch);  // "Endform": mismo patron que
                                              // checkPerfectDay, autonoma
                                              // (notificacion+dex+save

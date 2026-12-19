@@ -8,6 +8,8 @@
 #define DEX_EEVEE 133  // rama: 134/135/136 (gen1) + 196/197 (gen2) + 470/471 (gen4)
 
 // rareza: 0 = solo por evolucion, 1 = comun, 2 = raro, 3 = legendario
+// seit 7.07 von Hand geaendert (dieser Ordner enthaelt den Generator nicht): jede Art MIT Vorentwicklung ist R_EVO (z.B. Magmar <- Magby, Pikachu <- Pichu),
+// die Babys Wonneira (440), Pantimimi (439) und Mampfaxo (446) sind R_RARO (wie vorher ihre Linien Chaneira, Pantimos und Relaxo).
 enum : uint8_t { R_EVO = 0, R_COMUN, R_RARO, R_LEGENDARIO };
 
 // tipos elementales (los 17 que existen como tipo principal en la era
@@ -97,7 +99,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "FEAROW", 0, 0, R_EVO, 0x8C4D, 65, 90, 65, 100, 0, TYPE_NORMAL },  // 22 normal
   { "EKANS", 24, 22, R_COMUN, 0x8A73, 35, 60, 44, 55, 0, TYPE_POISON },  // 23 veneno
   { "ARBOK", 0, 0, R_EVO, 0x8A73, 60, 95, 69, 80, 0, TYPE_POISON },  // 24 veneno
-  { "PIKACHU", 26, 30, R_COMUN, 0xBCA1, 35, 55, 40, 90, 0, TYPE_ELECTRIC },  // 25 electrico
+  { "PIKACHU", 26, 30, R_EVO, 0xBCA1, 35, 55, 40, 90, 0, TYPE_ELECTRIC },  // 25 electrico
   { "RAICHU", 0, 0, R_EVO, 0xBCA1, 60, 90, 55, 110, 0, TYPE_ELECTRIC },  // 26 electrico
   { "SANDSHREW", 28, 22, R_COMUN, 0xB447, 50, 75, 85, 40, 4, TYPE_GROUND },  // 27 tierra
   { "SANDSLASH", 0, 0, R_EVO, 0xB447, 75, 100, 110, 65, 4, TYPE_GROUND },  // 28 tierra
@@ -107,11 +109,11 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "NIDORAN m", 33, 16, R_COMUN, 0x8A73, 46, 57, 40, 50, 0, TYPE_POISON },  // 32 veneno
   { "NIDORINO", 34, 30, R_EVO, 0x8A73, 61, 72, 57, 65, 0, TYPE_POISON },  // 33 veneno
   { "NIDOKING", 0, 0, R_EVO, 0x8A73, 81, 102, 77, 85, 0, TYPE_POISON },  // 34 veneno
-  { "CLEFAIRY", 36, 30, R_COMUN, 0x8C4D, 70, 45, 48, 35, 0, TYPE_NORMAL },  // 35 normal
+  { "CLEFAIRY", 36, 30, R_EVO, 0x8C4D, 70, 45, 48, 35, 0, TYPE_NORMAL },  // 35 normal
   { "CLEFABLE", 0, 0, R_EVO, 0x8C4D, 95, 70, 73, 60, 0, TYPE_NORMAL },  // 36 normal
   { "VULPIX", 38, 30, R_COMUN, 0xEA87, 38, 41, 40, 65, 3, TYPE_FIRE },  // 37 fuego
   { "NINETALES", 0, 0, R_EVO, 0xEA87, 73, 76, 75, 100, 3, TYPE_FIRE },  // 38 fuego
-  { "JIGGLYPUFF", 40, 30, R_COMUN, 0x8C4D, 115, 45, 20, 20, 0, TYPE_NORMAL },  // 39 normal
+  { "JIGGLYPUFF", 40, 30, R_EVO, 0x8C4D, 115, 45, 20, 20, 0, TYPE_NORMAL },  // 39 normal
   { "WIGGLYTUFF", 0, 0, R_EVO, 0x8C4D, 140, 70, 45, 45, 0, TYPE_NORMAL },  // 40 normal
   { "ZUBAT", 42, 22, R_COMUN, 0x8A73, 40, 45, 35, 55, 0, TYPE_POISON },  // 41 veneno
   { "GOLBAT", 169, 30, R_EVO, 0x8A73, 75, 80, 70, 90, 0, TYPE_POISON },  // 42 veneno -> evoluciona a Crobat (gen2) por vinculo, simplificado a nivel
@@ -154,7 +156,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "SLOWPOKE", 80, 37, R_COMUN, 0x4C98, 90, 65, 65, 15, 1, TYPE_WATER },  // 79 agua
   { "SLOWBRO", 0, 0, R_EVO, 0x4C98, 95, 75, 110, 30, 1, TYPE_WATER },  // 80 agua
   { "MAGNEMITE", 82, 30, R_COMUN, 0xBCA1, 25, 35, 70, 45, 0, TYPE_ELECTRIC },  // 81 electrico
-  { "MAGNETON", 462, 30, R_EVO, 0xBCA1, 50, 60, 95, 70, 0, TYPE_ELECTRIC },  // 82 electrico
+  { "MAGNETON", 462, 31, R_EVO, 0xBCA1, 50, 60, 95, 70, 0, TYPE_ELECTRIC },  // 82 electrico (seit 7.02: Stufe 31 statt 30 = mindestens 1 Level nach Magnemite)
   { "FARFETCHD", 0, 0, R_RARO, 0x8C4D, 52, 90, 55, 60, 0, TYPE_NORMAL },  // 83 normal
   { "DODUO", 85, 31, R_COMUN, 0x8C4D, 35, 85, 45, 75, 0, TYPE_NORMAL },  // 84 normal
   { "DODRIO", 0, 0, R_EVO, 0x8C4D, 60, 110, 70, 110, 0, TYPE_NORMAL },  // 85 normal
@@ -178,14 +180,14 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "EXEGGUTOR", 0, 0, R_EVO, 0x3C49, 95, 95, 85, 55, 2, TYPE_GRASS },  // 103 planta
   { "CUBONE", 105, 28, R_COMUN, 0xB447, 50, 50, 95, 35, 4, TYPE_GROUND },  // 104 tierra
   { "MAROWAK", 0, 0, R_EVO, 0xB447, 60, 80, 110, 45, 4, TYPE_GROUND },  // 105 tierra
-  { "HITMONLEE", 0, 0, R_RARO, 0xA2A5, 50, 120, 53, 87, 0, TYPE_FIGHTING },  // 106 lucha
-  { "HITMONCHAN", 0, 0, R_RARO, 0xA2A5, 50, 105, 79, 76, 0, TYPE_FIGHTING },  // 107 lucha
+  { "HITMONLEE", 0, 0, R_EVO, 0xA2A5, 50, 120, 53, 87, 0, TYPE_FIGHTING },  // 106 lucha
+  { "HITMONCHAN", 0, 0, R_EVO, 0xA2A5, 50, 105, 79, 76, 0, TYPE_FIGHTING },  // 107 lucha
   { "LICKITUNG", 463, 30, R_RARO, 0x8C4D, 90, 55, 75, 30, 0, TYPE_NORMAL },  // 108 normal
   { "KOFFING", 110, 35, R_COMUN, 0x8A73, 40, 65, 95, 35, 0, TYPE_POISON },  // 109 veneno
   { "WEEZING", 0, 0, R_EVO, 0x8A73, 65, 90, 120, 60, 0, TYPE_POISON },  // 110 veneno
   { "RHYHORN", 112, 42, R_RARO, 0xB447, 80, 85, 95, 25, 4, TYPE_GROUND },  // 111 tierra
-  { "RHYDON", 464, 40, R_EVO, 0xB447, 105, 130, 120, 40, 4, TYPE_GROUND },  // 112 tierra
-  { "CHANSEY", 242, 30, R_RARO, 0x8C4D, 250, 5, 5, 50, 0, TYPE_NORMAL },  // 113 normal -> evoluciona a Blissey (gen2) por vinculo, simplificado a nivel
+  { "RHYDON", 464, 43, R_EVO, 0xB447, 105, 130, 120, 40, 4, TYPE_GROUND },  // 112 tierra (seit 7.02: Stufe 43 statt 40 = mindestens 1 Level nach Rhyhorn)
+  { "CHANSEY", 242, 31, R_EVO, 0x8C4D, 250, 5, 5, 50, 0, TYPE_NORMAL },  // 113 normal -> evoluciona a Blissey (gen2) por vinculo, simplificado a nivel (seit 7.02: Stufe 31 statt 30 = mindestens 1 Level nach Happiny)
   { "TANGELA", 465, 30, R_RARO, 0x3C49, 65, 55, 115, 60, 2, TYPE_GRASS },  // 114 planta
   { "KANGASKHAN", 0, 0, R_RARO, 0x8C4D, 105, 95, 80, 90, 0, TYPE_NORMAL },  // 115 normal
   { "HORSEA", 117, 32, R_COMUN, 0x4C98, 30, 40, 70, 60, 1, TYPE_WATER },  // 116 agua
@@ -194,11 +196,11 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "SEAKING", 0, 0, R_EVO, 0x4C98, 80, 92, 65, 68, 1, TYPE_WATER },  // 119 agua
   { "STARYU", 121, 30, R_COMUN, 0x4C98, 30, 45, 55, 85, 1, TYPE_WATER },  // 120 agua
   { "STARMIE", 0, 0, R_EVO, 0x4C98, 60, 75, 85, 115, 1, TYPE_WATER },  // 121 agua
-  { "MR. MIME", 0, 0, R_RARO, 0xD28F, 40, 45, 65, 90, 0, TYPE_PSYCHIC },  // 122 psiquico
+  { "MR. MIME", 0, 0, R_EVO, 0xD28F, 40, 45, 65, 90, 0, TYPE_PSYCHIC },  // 122 psiquico
   { "SCYTHER", 212, 30, R_RARO, 0x7CC4, 70, 110, 80, 105, 2, TYPE_BUG },  // 123 bicho -> evoluciona a Scizor (gen2)
-  { "JYNX", 0, 0, R_RARO, 0x4DB8, 65, 50, 35, 95, 5, TYPE_ICE },  // 124 hielo
-  { "ELECTABUZZ", 466, 40, R_RARO, 0xBCA1, 65, 83, 57, 105, 0, TYPE_ELECTRIC },  // 125 electrico
-  { "MAGMAR", 467, 40, R_RARO, 0xEA87, 65, 95, 57, 93, 3, TYPE_FIRE },  // 126 fuego
+  { "JYNX", 0, 0, R_EVO, 0x4DB8, 65, 50, 35, 95, 5, TYPE_ICE },  // 124 hielo
+  { "ELECTABUZZ", 466, 40, R_EVO, 0xBCA1, 65, 83, 57, 105, 0, TYPE_ELECTRIC },  // 125 electrico
+  { "MAGMAR", 467, 40, R_EVO, 0xEA87, 65, 95, 57, 93, 3, TYPE_FIRE },  // 126 fuego
   { "PINSIR", 0, 0, R_RARO, 0x7CC4, 65, 125, 100, 85, 2, TYPE_BUG },  // 127 bicho
   { "TAUROS", 0, 0, R_RARO, 0x8C4D, 75, 100, 95, 110, 0, TYPE_NORMAL },  // 128 normal
   { "MAGIKARP", 130, 20, R_COMUN, 0x4C98, 20, 10, 55, 80, 1, TYPE_WATER },  // 129 agua
@@ -215,7 +217,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "KABUTO", 141, 40, R_RARO, 0x9407, 30, 80, 90, 55, 1, TYPE_ROCK },  // 140 roca
   { "KABUTOPS", 0, 0, R_EVO, 0x9407, 60, 115, 105, 80, 1, TYPE_ROCK },  // 141 roca
   { "AERODACTYL", 0, 0, R_RARO, 0x9407, 80, 105, 65, 130, 4, TYPE_ROCK },  // 142 roca
-  { "SNORLAX", 0, 0, R_RARO, 0x8C4D, 160, 110, 65, 30, 0, TYPE_NORMAL },  // 143 normal
+  { "SNORLAX", 0, 0, R_EVO, 0x8C4D, 160, 110, 65, 30, 0, TYPE_NORMAL },  // 143 normal
   { "ARTICUNO", 0, 0, R_LEGENDARIO, 0x4DB8, 90, 85, 100, 85, 5, TYPE_ICE },  // 144 hielo
   { "ZAPDOS", 0, 0, R_LEGENDARIO, 0xBCA1, 90, 90, 85, 100, 0, TYPE_ELECTRIC },  // 145 electrico
   { "MOLTRES", 0, 0, R_LEGENDARIO, 0xEA87, 90, 100, 90, 90, 3, TYPE_FIRE },  // 146 fuego
@@ -257,7 +259,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "BELLOSSOM", 0, 0, R_EVO, 0x3C49, 75, 80, 95, 50, 2, TYPE_GRASS },  // 182 grass
   { "MARILL", 184, 18, R_EVO, 0x4C98, 70, 20, 50, 40, 1, TYPE_WATER },  // 183 water
   { "AZUMARILL", 0, 0, R_EVO, 0x4C98, 100, 50, 80, 50, 1, TYPE_WATER },  // 184 water
-  { "SUDOWOODO", 0, 0, R_COMUN, 0x9407, 70, 100, 115, 30, 4, TYPE_ROCK },  // 185 rock
+  { "SUDOWOODO", 0, 0, R_EVO, 0x9407, 70, 100, 115, 30, 4, TYPE_ROCK },  // 185 rock
   { "POLITOED", 0, 0, R_EVO, 0x4C98, 90, 75, 75, 70, 1, TYPE_WATER },  // 186 water
   { "HOPPIP", 188, 18, R_COMUN, 0x3C49, 35, 35, 40, 50, 2, TYPE_GRASS },  // 187 grass
   { "SKIPLOOM", 189, 27, R_EVO, 0x3C49, 55, 45, 50, 80, 2, TYPE_GRASS },  // 188 grass
@@ -293,12 +295,12 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "SLUGMA", 219, 38, R_COMUN, 0xEA87, 40, 40, 40, 20, 3, TYPE_FIRE },  // 218 fire
   { "MAGCARGO", 0, 0, R_EVO, 0xEA87, 60, 50, 120, 30, 3, TYPE_FIRE },  // 219 fire
   { "SWINUB", 221, 33, R_COMUN, 0x4DB8, 50, 50, 40, 50, 5, TYPE_ICE },  // 220 ice
-  { "PILOSWINE", 473, 30, R_EVO, 0x4DB8, 100, 100, 80, 50, 5, TYPE_ICE },  // 221 ice
+  { "PILOSWINE", 473, 34, R_EVO, 0x4DB8, 100, 100, 80, 50, 5, TYPE_ICE },  // 221 ice (seit 7.02: Stufe 34 statt 30 = mindestens 1 Level nach Swinub)
   { "CORSOLA", 0, 0, R_RARO, 0x4C98, 65, 55, 95, 35, 1, TYPE_WATER },  // 222 water
   { "REMORAID", 224, 25, R_COMUN, 0x4C98, 35, 65, 35, 65, 1, TYPE_WATER },  // 223 water
   { "OCTILLERY", 0, 0, R_EVO, 0x4C98, 75, 105, 75, 45, 1, TYPE_WATER },  // 224 water
   { "DELIBIRD", 0, 0, R_RARO, 0x4DB8, 45, 55, 45, 75, 5, TYPE_ICE },  // 225 ice
-  { "MANTINE", 0, 0, R_RARO, 0x4C98, 85, 40, 70, 70, 1, TYPE_WATER },  // 226 water
+  { "MANTINE", 0, 0, R_EVO, 0x4C98, 85, 40, 70, 70, 1, TYPE_WATER },  // 226 water
   { "SKARMORY", 0, 0, R_RARO, 0x7C73, 65, 80, 140, 70, 4, TYPE_STEEL },  // 227 steel
   { "HOUNDOUR", 229, 24, R_COMUN, 0x5A6E, 45, 60, 30, 65, 0, TYPE_DARK },  // 228 dark
   { "HOUNDOOM", 0, 0, R_EVO, 0x5A6E, 75, 90, 50, 95, 0, TYPE_DARK },  // 229 dark
@@ -387,7 +389,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "MINUN", 0, 0, R_COMUN, 0xBCA1, 60, 40, 50, 95, 0, TYPE_ELECTRIC },  // 312 electric
   { "VOLBEAT", 0, 0, R_COMUN, 0x7CC4, 65, 73, 75, 85, 2, TYPE_BUG },  // 313 bug
   { "ILLUMISE", 0, 0, R_COMUN, 0x7CC4, 65, 47, 75, 85, 2, TYPE_BUG },  // 314 bug
-  { "ROSELIA", 407, 30, R_COMUN, 0x3C49, 50, 60, 45, 65, 2, TYPE_GRASS },  // 315 grass
+  { "ROSELIA", 407, 30, R_EVO, 0x3C49, 50, 60, 45, 65, 2, TYPE_GRASS },  // 315 grass
   { "GULPIN", 317, 26, R_COMUN, 0x8A73, 70, 43, 53, 40, 0, TYPE_POISON },  // 316 poison
   { "SWALOT", 0, 0, R_EVO, 0x8A73, 100, 73, 83, 55, 0, TYPE_POISON },  // 317 poison
   { "CARVANHA", 319, 30, R_COMUN, 0x4C98, 45, 90, 20, 65, 1, TYPE_WATER },  // 318 water
@@ -430,7 +432,7 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "DUSKULL", 356, 37, R_COMUN, 0x6AD3, 20, 40, 90, 25, 0, TYPE_GHOST },  // 355 ghost
   { "DUSCLOPS", 477, 40, R_EVO, 0x6AD3, 40, 70, 130, 25, 0, TYPE_GHOST },  // 356 ghost
   { "TROPIUS", 0, 0, R_RARO, 0x3C49, 99, 68, 83, 51, 2, TYPE_GRASS },  // 357 grass
-  { "CHIMECHO", 0, 0, R_COMUN, 0xD28F, 75, 50, 80, 65, 0, TYPE_PSYCHIC },  // 358 psychic
+  { "CHIMECHO", 0, 0, R_EVO, 0xD28F, 75, 50, 80, 65, 0, TYPE_PSYCHIC },  // 358 psychic
   { "ABSOL", 0, 0, R_RARO, 0x5A6E, 65, 130, 60, 75, 0, TYPE_DARK },  // 359 dark
   { "WYNAUT", 202, 15, R_COMUN, 0xD28F, 95, 23, 48, 23, 0, TYPE_PSYCHIC },  // 360 psychic
   { "SNORUNT", 362, 42, R_RARO, 0x4DB8, 50, 50, 50, 50, 5, TYPE_ICE },  // 361 ice
@@ -511,14 +513,14 @@ static const DexEntry DEX_TBL[DEX_COUNT + 1] = {
   { "BRONZOR", 437, 33, R_COMUN, 0x7C73, 57, 24, 86, 23, 4, TYPE_STEEL },  // 436 steel
   { "BRONZONG", 0, 0, R_EVO, 0x7C73, 67, 89, 116, 33, 4, TYPE_STEEL },  // 437 steel
   { "BONSLY", 185, 30, R_COMUN, 0x9407, 50, 80, 95, 10, 4, TYPE_ROCK },  // 438 rock
-  { "MIME JR", 122, 30, R_COMUN, 0xD28F, 20, 25, 45, 60, 0, TYPE_PSYCHIC },  // 439 psychic
-  { "HAPPINY", 113, 30, R_COMUN, 0x8C4D, 100, 5, 5, 30, 0, TYPE_NORMAL },  // 440 normal
+  { "MIME JR", 122, 30, R_RARO, 0xD28F, 20, 25, 45, 60, 0, TYPE_PSYCHIC },  // 439 psychic
+  { "HAPPINY", 113, 30, R_RARO, 0x8C4D, 100, 5, 5, 30, 0, TYPE_NORMAL },  // 440 normal
   { "CHATOT", 0, 0, R_RARO, 0x8C4D, 76, 65, 45, 91, 0, TYPE_NORMAL },  // 441 normal
   { "SPIRITOMB", 0, 0, R_COMUN, 0x6AD3, 50, 92, 108, 35, 0, TYPE_GHOST },  // 442 ghost
   { "GIBLE", 444, 24, R_RARO, 0x5A98, 58, 70, 45, 42, 1, TYPE_DRAGON },  // 443 dragon
   { "GABITE", 445, 48, R_EVO, 0x5A98, 68, 90, 65, 82, 1, TYPE_DRAGON },  // 444 dragon
   { "GARCHOMP", 0, 0, R_EVO, 0x5A98, 108, 130, 95, 102, 1, TYPE_DRAGON },  // 445 dragon
-  { "MUNCHLAX", 143, 25, R_COMUN, 0x8C4D, 135, 85, 40, 5, 0, TYPE_NORMAL },  // 446 normal
+  { "MUNCHLAX", 143, 25, R_RARO, 0x8C4D, 135, 85, 40, 5, 0, TYPE_NORMAL },  // 446 normal
   { "RIOLU", 448, 25, R_COMUN, 0xA2A5, 40, 70, 40, 60, 0, TYPE_FIGHTING },  // 447 fighting
   { "LUCARIO", 0, 0, R_EVO, 0xA2A5, 70, 110, 70, 90, 0, TYPE_FIGHTING },  // 448 fighting
   { "HIPPOPOTAS", 450, 34, R_COMUN, 0xB447, 68, 72, 78, 32, 4, TYPE_GROUND },  // 449 ground

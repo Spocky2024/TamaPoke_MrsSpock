@@ -23,18 +23,20 @@
 #include "i18n.h"
 #include "audio.h"
 #include "imu.h"
+#include "savexfer.h"  // seit 7.11: Speicherstand sichern/zurueckspielen (USB, Web-Installer)
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEServer.h>
 #include <BLEClient.h>
 #include <BLEScan.h>
 #include <esp_system.h>
+#include <nvs.h>  // seit 6.92: nvs_get_stats() fuer die Speicher-Diagnose
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 // Version del firmware. Subir este numero en cada release (y manifest.json para
 // el instalador web). Se muestra en la pantalla de ajustes y por serie al arrancar.
-#define FW_VERSION "6.78"
+#define FW_VERSION "7.14"
 
 // Pokedex-Regionen. Jede Region beginnt auf einer neuen Seite (16 Arten pro
 // Seite, die letzte Seite einer Region kann halb leer sein): Kanto 10 Seiten,
@@ -254,13 +256,23 @@ struct { int16_t x, y; uint8_t r, ph; } bubbles[14];
 uint32_t feedMenuUntil = 0;   // selector de comida abierto hasta este millis
 // Optik (seit 6.0, experimentell): 0 = A (klassisch), 1 = B (neu). Nur Zeichnen,
 // die Spielfunktion haengt nie davon ab. Gespeichert unter "look".
-uint8_t gLook = 0;
+// seit 7.08: Vorgabe ist B (ohne gespeicherten Wert, also bei einem frisch geflashten oder zurueckgesetzten Board); ein gespeicherter Wert (0 oder 1) gilt weiter.
+uint8_t gLook = 1;
 #define LOOK_B (gLook == 1)
 uint32_t eggHeartAt[3] = { 0, 0, 0 };  // Optik B: Zeitpunkte der letzten Ei-Taps (je ein steigendes Herz)
 uint8_t eggHeartIdx = 0;
 uint8_t eatItem = 0;          // zuletzt gefuettert: 0 Essen, 1/2 Beere, 3 Suessigkeit (fuer Optik B)
 uint32_t sleepMsgUntil = 0;   // aviso breve del boton dormir/luz (que paso)
 StrId sleepMsgId = S_HAPPY;   // que texto mostrar mientras sleepMsgUntil este activo
+uint32_t fightMsgUntil = 0;   // seit 6.79: Meldung "ATK +10" nach einem Streit (statusMsg)
+char fightMsgBuf[24] = "";
+bool fightMsgDeferred = false;  // seit 6.81: Meldung nach Ausflug-Ereignis 2/4 erst zeigen, wenn die Ergebnisseite geschlossen ist
+// fuellt fightMsgBuf: "ATK +10" / "DEF +10" / "SPD +10" bzw. "ATK max" (Wert war schon 100)
+static void setBonusMsg(uint8_t which, uint8_t got) {
+  const char *lbl = (which == 0) ? T(S_ATK_MAX) : (which == 1) ? T(S_DEF_MAX) : T(S_SPD_MAX);
+  if (got == 0) snprintf(fightMsgBuf, sizeof(fightMsgBuf), "%s", lbl);
+  else snprintf(fightMsgBuf, sizeof(fightMsgBuf), T(which == 0 ? S_STR_GAIN_FMT : which == 1 ? S_DEF_GAIN_FMT : S_SPD_GAIN_FMT), (unsigned)got);
+}
 
 // minijuego "toques": mantener la pokeball en el aire
 bool gameOpen = false;
@@ -308,6 +320,14 @@ uint8_t battleBlockedHits = 0;  // veces que el rival fallo contra nosotros
 uint8_t battlePhase = 0;   // 0 pausa, 1 proyectil volando, 2 impacto/reaccion, 3 fin de turno, 4 resultado
 uint32_t battlePhaseUntil = 0;
 float battleBallX = 0, battleBallY = 0;
+bool battleGlitter = false;    // seit 6.96: Glitzer-Bonus gilt fuer diesen Kampf (beim Start festgehalten, endet nicht mittendrin)
+bool battleWillMiss = false;   // seit 6.96: Fehlschlag-Wurf des laufenden Angriffs, schon beim Abschuss gewuerfelt (die Schild-Optik braucht ihn vor dem Aufprall)
+uint8_t battleFx = 0;          // seit 6.96: 0 nichts, 1 Glitzer-Schild hat den gegnerischen Schuss abgewehrt, 2 Glitzer-Treffer; seit 7.01: 3 Herzschild, 4 Herzangriff
+bool battleHeart = false;        // seit 7.01: Herz-Bonus gilt fuer diesen Kampf (Bindung 100, beim Start festgehalten; seit 7.03 nur ohne Grundwert unter 25)
+bool battleHeartShield = false;  // seit 7.01: der laufende gegnerische Angriff wird vom Herzschild abgewehrt (beim Abschuss gewuerfelt, wie battleWillMiss)
+uint8_t gPmdTintAmt = 0;         // seit 7.01: Farbstich (0..255) fuer den naechsten drawPmdActM-Aufruf (Herzangriff: der getroffene Gegner pulsiert rosa); 0 = aus, Zeichnung unveraendert
+uint16_t gPmdTintCol = 0;        // seit 7.01: Farbe dieses Stichs
+uint8_t battleBonusRoll = 0;     // seit 7.01: Wurf 0..99 des laufenden Angriffs fuer die Bonus-Toepfe; eigener Angriff: Glitzer-Treffer / Herzangriff, gegnerischer: Herzschild
 #ifndef BATTLE_SHOT_START
 #define BATTLE_SHOT_START 30   // Startversatz des Geschosses in Richtung Gegner (px)
 #endif
@@ -627,19 +647,21 @@ static void startVisitFromMeet() {
     pet.visitBerryDelta = 1;
   }
 
-  // Streiten statt Spielen: 20% Chance, aus einer Kombination beider
+  // Streiten statt Spielen: FIGHT_PERCENT (20 %, muss zu aelteren Staenden passen) Chance, aus einer Kombination beider
   // ausgetauschten Zufallszahlen (symmetrisch, beide Seiten kommen auf
-  // dasselbe Ergebnis) -- bei einem Beeren-Geschenk immer 0% (nur Spielen)
+  // dasselbe Ergebnis) -- bei einem Beeren-Geschenk immer 0% (nur Spielen).
+  // Nach dem Streit (siehe visitTick) gibt es +10 auf einen zufaelligen Kampfwert
   bool berryGifted = (pet.visitBerryDelta != 0);
   uint32_t combined = meetMyPacket.roleRand ^ meetPartnerPacket.roleRand;
-  pet.visitFighting = !berryGifted && ((combined % 100) < 20);
+  pet.visitFighting = !berryGifted && ((combined % 100) < FIGHT_PERCENT);
   if (pet.visitFighting) {
     // Streit: Halbierung passiert jetzt gleich zu Beginn, nicht erst am
     // Ende -- sonst koennte man die Strafe durch Ausschalten umgehen
-    pet.fullness = pet.fullness / 2;
-    pet.joy = pet.joy / 2;
-    pet.energy = pet.energy / 2;
-    pet.hygiene = pet.hygiene / 2;
+    // seit 6.81: nur noch auf 3/4 statt auf die Haelfte (FIGHT_KEEP_NUM/DEN)
+    pet.fullness = (uint8_t)((uint16_t)pet.fullness * FIGHT_KEEP_NUM / FIGHT_KEEP_DEN);
+    pet.joy = (uint8_t)((uint16_t)pet.joy * FIGHT_KEEP_NUM / FIGHT_KEEP_DEN);
+    pet.energy = (uint8_t)((uint16_t)pet.energy * FIGHT_KEEP_NUM / FIGHT_KEEP_DEN);
+    pet.hygiene = (uint8_t)((uint16_t)pet.hygiene * FIGHT_KEEP_NUM / FIGHT_KEEP_DEN);
   }
 
   pet.requestSave();
@@ -845,6 +867,14 @@ void visitTick() {
     if (pet.visitPartnerJoy > pet.joy) pet.joy = pet.visitPartnerJoy;
     if (pet.visitPartnerEnergy > pet.energy) pet.energy = pet.visitPartnerEnergy;
     if (pet.visitPartnerHygiene > pet.hygiene) pet.hygiene = pet.visitPartnerHygiene;
+    pet.meetingBond();  // seit 6.84: friedliches Treffen (ohne Streit): +1 Bindung fuer beide Pokemon (jede Seite fuer ihr eigenes)
+  } else {
+    // seit 6.79: nach dem Streit +10 auf ATK, DEF oder SPD (jede Seite wuerfelt
+    // fuer ihr eigenes Pokemon). visiting wird gleich danach false: nur einmal.
+    uint8_t which = 0;
+    uint8_t got = pet.fightBonus(which);
+    setBonusMsg(which, got);
+    fightMsgUntil = millis() + 6000;
   }
   pet.visiting = false;
   pet.requestSave();
@@ -862,7 +892,7 @@ void setup() {
   // monitor serie abierto en el host (el bufer TX del USB CDC se llena
   // y nadie lo vacia) -> con timeout 0 los mensajes se descartan
   Serial.setTxTimeoutMs(0);
-  Serial.printf("TamaPoke fw v%s\n", FW_VERSION);
+  Serial.printf("TamaPoke fw v%s\n", FW_VERSION);  // seit 7.12 liest der Web-Installer diese Zeile (frischer Start + Version): Wortlaut nicht aendern
   loadLang();  // idioma guardado (ES por defecto)
   loadLook();  // Optik A/B
   {
@@ -910,6 +940,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(TP_INT), touchIsr, FALLING);
 
   pet.begin();
+  nvsReport("Start");  // seit 6.92: Fuellstand des Spielstand-Speichers (seriell)
   bool tripWasInterrupted = pet.tripActiveFlag;  // vor syncClock() gecapturado:
                                                     // syncClock() podria borrarlo
                                                     // si se cruzo el sueno forzado
@@ -979,6 +1010,10 @@ void loop() {
   bool evoReady = pet.wantEvolveButton();
   if (evoReady && !wasEvoReady) sfxPlay(SFX_MEDAL);
   wasEvoReady = evoReady;
+  // seit 7.03: der Entwickeln-Dialog ("Entwickeln?" / "Behalten") schliesst sich von selbst, sobald das Pokemon nicht mehr bereit ist (ein Wert faellt
+  // unter 25, es schlaeft ein ...). Vorher blieb er offen und "Entwickeln" tat dann ohne Meldung nichts. Zaehlt NICHT als "Behalten": wird es wieder
+  // bereit, kommt der grosse Knopf wie gewohnt zurueck. Ohne Zeitlimit, solange es bereit ist. Der Abschied-Dialog (choiceKind 2) bleibt unberuehrt
+  if (choiceKind == 1 && !pet.canEvolveNow()) choiceKind = 0;
   // aviso sombrio cuando el bicho esta a punto de escaparse por abandono
   static bool wasRunReady = false;
   bool runReady = pet.canRunawayNow();
@@ -1158,12 +1193,96 @@ void memLog(const char *tag) {
                 (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024));
 }
 
+// ---- seit 6.92: Diagnose des Spielstand-Speichers (NVS), nur serielle Ausgabe ----
+// Ein NVS-Eintrag hat 32 Byte; ein Feld ("Blob") braucht 2 Eintraege plus ceil(Bytes/32).
+// Ausgabe beim Start und auf den Befehl "NVS". Die Hochrechnung zeigt, ob der Speicher bei 1025 Arten reicht
+// (Felder pro Art: Medaillen 1 Byte; Begegnungen, Kaempfe, Siege, aufgezogen je 2 Byte; Pokedex-Bitmaps 1 Bit).
+static uint32_t nvsEnt(uint32_t bytes) { return 2 + (bytes + 31) / 32; }
+
+void nvsReport(const char *tag) {
+  nvs_stats_t st;
+  if (nvs_get_stats(NULL, &st) != ESP_OK) {
+    Serial.printf("NVS [%s]: Abfrage fehlgeschlagen\n", tag);
+    return;
+  }
+  const uint32_t N2 = 1025;  // Hochrechnung: alle Arten bis #1025
+  uint32_t curB[7] = { (uint32_t)sizeof(pet.dexMedals), (uint32_t)sizeof(pet.dexEncounters), (uint32_t)sizeof(pet.dexBattleTotal),
+                       (uint32_t)sizeof(pet.dexBattleWins), (uint32_t)sizeof(pet.dexRaised), (uint32_t)sizeof(pet.dexReg),
+                       (uint32_t)sizeof(pet.dexShinyReg) };
+  uint32_t newB[7] = { N2 + 1, 2 * (N2 + 1), 2 * (N2 + 1), 2 * (N2 + 1), 2 * (N2 + 1), (N2 + 7) / 8, (N2 + 7) / 8 };
+  uint32_t curSum = 0, newSum = 0, curEnt = 0, newEnt = 0, bigNew = 0;
+  for (int i = 0; i < 7; i++) {
+    curSum += curB[i]; newSum += newB[i];
+    curEnt += nvsEnt(curB[i]); newEnt += nvsEnt(newB[i]);
+    if (nvsEnt(newB[i]) > bigNew) bigNew = nvsEnt(newB[i]);
+  }
+  uint32_t extra = (newEnt > curEnt) ? newEnt - curEnt : 0;
+  uint32_t peak = extra + bigNew;  // zusaetzlich beim Neuschreiben des groessten Feldes (altes liegt bis dahin noch da)
+  const uint32_t reserve = 126;    // seit 6.93: eine Seite haelt NVS immer leer (zaehlt in "frei" mit, ist aber nicht nutzbar)
+  uint32_t avail = (st.free_entries > reserve) ? (uint32_t)st.free_entries - reserve : 0;
+  Serial.printf("NVS [%s]: belegt %u, frei %u, gesamt %u Eintraege (je 32 Byte), Namensraeume %u\n", tag,
+                (unsigned)st.used_entries, (unsigned)st.free_entries, (unsigned)st.total_entries, (unsigned)st.namespace_count);
+  Serial.printf("NVS [%s]: Pokedex-Felder jetzt %u Byte (%u Arten), bei %u Arten %u Byte\n", tag, (unsigned)curSum,
+                (unsigned)DEX_COUNT, (unsigned)N2, (unsigned)newSum);
+  Serial.printf("NVS [%s]: verfuegbar (ohne Reserve-Seite) %u von %u nutzbaren Eintraegen\n", tag, (unsigned)avail,
+                (unsigned)(st.total_entries > reserve ? st.total_entries - reserve : 0));
+  Serial.printf("NVS [%s]: bei %u Arten ca. %u Eintraege mehr; Spitze beim Speichern ca. %u mehr als jetzt -> verfuegbar jetzt %u: %s\n", tag,
+                (unsigned)N2, (unsigned)extra, (unsigned)peak, (unsigned)avail, (avail >= peak + 20) ? "reicht" : "WIRD ENG");
+}
+
+// ---- seit 7.10: Anzeigetest der Krone (serieller Befehl "KRONE" oder "CROWN") ----
+// Die Krone erscheint erst bei 493/493, das dauert Monate. Mit dem Befehl zeigt die Favoriten-Seite 5 Minuten lang die finale Stufe, damit man sie
+// schon vorher auf dem Geraet sehen kann. Das ist NUR eine Anzeige: ein Zeitpunkt im Arbeitsspeicher (RAM), den allein renderPokedexOverview() ueber
+// pokedexShownCount() liest. Der Test fasst weder den Spielstand noch das Pokedex noch den Speicher (NVS) an: kein save(), keine Stufenmeldung, kein
+// neuer Schluessel. Ein Neustart beendet ihn sofort; sonst endet er nach FAV_CROWN_TEST_MS von selbst oder mit einem zweiten "KRONE".
+#define FAV_CROWN_TEST_MS 300000UL
+static bool favCrownTest = false;
+static uint32_t favCrownTestEnd = 0;
+static bool favCrownTestOn(uint32_t now) { return favCrownTest && (int32_t)(favCrownTestEnd - now) > 0; }
+static uint16_t pokedexShownCount(uint32_t now) { return favCrownTestOn(now) ? (uint16_t)DEX_COUNT : pet.registeredCount(); }
+static const char *favCrownTestToggle(uint32_t now) {
+  static char msg[300];
+  if (favCrownTestOn(now)) {
+    favCrownTest = false;
+    snprintf(msg, sizeof(msg), "KRONE: Test AUS. Die Favoriten-Seite zeigt wieder den echten Stand (%u/%u).", (unsigned)pet.registeredCount(), (unsigned)DEX_COUNT);
+  } else {
+    favCrownTest = true;
+    favCrownTestEnd = now + FAV_CROWN_TEST_MS;
+    snprintf(msg, sizeof(msg),
+             "KRONE: Test AN fuer %lu Minuten. Nur die Favoriten-Seite (im Spiel nach rechts wischen) zeigt die finale Stufe %u/%u. Nur Anzeige im Arbeitsspeicher: "
+             "nichts wird gespeichert, der echte Stand bleibt %u/%u. Nochmal KRONE beendet den Test sofort.",
+             (unsigned long)(FAV_CROWN_TEST_MS / 60000UL), (unsigned)DEX_COUNT, (unsigned)DEX_COUNT, (unsigned)pet.registeredCount(), (unsigned)DEX_COUNT);
+  }
+  return msg;
+}
+
+// ---- seit 7.11: Speicherstand sichern und zurueckspielen (SAVEINFO / SAVEGET / SAVEPUT <n>, Code in savexfer.cpp) ----
+// Der Web-Installer legt daraus eine Sicherungsdatei an und spielt sie wieder zurueck. Hier nur die Uebergabe der Spielstand-Angaben:
+// SAVEGET und SAVEPUT speichern vorher einmal normal (RAM -> NVS), damit die Sicherung bzw. der Rueckweg den aktuellen Stand enthaelt.
+// Kehrt SAVEPUT zurueck, ist es gescheitert (nach Erfolg startet das Geraet neu): der heile Stand im Arbeitsspeicher wird dann gleich noch einmal gespeichert.
+static bool saveXferHandle(const String &line) {
+  if (!line.startsWith("SAVE")) return false;
+  SaveXferInfo si;
+  si.fw = FW_VERSION;
+  si.dex = pet.registeredCount();
+  si.dexTotal = (uint16_t)DEX_COUNT;
+  si.species = pet.speciesId;
+  si.name = (pet.speciesId >= 1 && pet.speciesId <= DEX_COUNT) ? DEX_TBL[pet.speciesId].name : (pet.isEgg() ? "Egg" : DEX_TBL[0].name);
+  si.nowEpoch = rtcEpoch();
+  bool isPut = line.startsWith("SAVEPUT ");
+  if (line == "SAVEGET" || isPut) pet.requestSave();
+  bool handled = saveXferCommand(line.c_str(), si);
+  if (isPut) pet.requestSave();
+  return handled;
+}
+
 void handleSerial() {
   if (!Serial.available()) return;
   String line = Serial.readStringUntil('\n');
   line.trim();
   if (line.length() == 0) return;
   if (sdSerialCommand(line)) return;
+  if (saveXferHandle(line)) return;  // seit 7.11
 
   if (line == "HATCH") {
     for (int i = 0; i < 15; i++) pet.eggTap();
@@ -1199,11 +1318,13 @@ void handleSerial() {
     if (!galleryOpen) galleryPmd.unload();
     Serial.println("DONE");
   } else if (line == "EGGS") {
-    // simula 20 tiradas de huevo (no cambia el estado del juego)
+    // simula 20 tiradas de huevo (no cambia el estado del juego; seit 7.00 wird der Favoriten-Zaehler danach zurueckgestellt)
+    uint8_t savedFavMiss = pet.favMissCount();
     for (int i = 0; i < 20; i++) {
       int16_t d = pet.pickEggSpecies();
       Serial.printf("%d:%s(r%u) ", d, DEX_TBL[d].name, DEX_TBL[d].rarity);
     }
+    pet.setFavMissCount(savedFavMiss);
     Serial.println();
     Serial.println("DONE");
   } else if (line == "SHINY") {  // alterna shiny del actual (pruebas)
@@ -1234,9 +1355,9 @@ void handleSerial() {
     else
       Serial.printf("Zeit in Endform: %.1f h, noetig: 24 h -> %s\n", secInFinal / 3600.0f,
                     secInFinal >= 24L * 3600 ? "erfuellt" : "NOCH NICHT");
-    Serial.printf("Wiederholungs-Sperre: farDeclinedAge=%lu, Alter=%lu -> %s\n",
-                  (unsigned long)pet.farDeclinedAgeValue(), (unsigned long)pet.ageMinutes,
-                  pet.ageMinutes >= pet.farDeclinedAgeValue() ? "frei" : "GESPERRT");
+    Serial.printf("Verabschiedung einmal abgelehnt: %s (Alter=%lu Min., Rekord=%u Tage)\n",
+                  pet.farDeclinedOnceValue() ? "JA (nur noch ueber den Button der Fortschrittsseite)" : "nein",
+                  (unsigned long)pet.ageMinutes, (unsigned)pet.bestAgeDaysNow());
     Serial.printf("schlaeft=%d zeremonie=%d besuch=%d meldungen=%d weglaufenBereit=%d\n",
                   pet.sleeping ? 1 : 0, (int)pet.ceremony, pet.visiting ? 1 : 0,
                   (int)pet.achvCount, pet.canRunawayNow() ? 1 : 0);
@@ -1248,6 +1369,12 @@ void handleSerial() {
     Serial.println("DONE");
   } else if (line == "RUN") {
     pet.startRunaway();
+    Serial.println("DONE");
+  } else if (line == "NVS") {
+    nvsReport("Abfrage");  // seit 6.92
+    Serial.println("DONE");
+  } else if (line.equalsIgnoreCase("KRONE") || line.equalsIgnoreCase("CROWN")) {  // seit 7.10: Anzeigetest der Krone (nur RAM, zeitbegrenzt)
+    Serial.println(favCrownTestToggle(millis()));
     Serial.println("DONE");
   } else if (line == "BEEP") {
     sfxPlay(SFX_HATCH);  // prueba de audio
@@ -1447,12 +1574,31 @@ void handleTouch() {
   // eleccion "junto / solo": cualquier toque decide segun la mitad tocada.
   // Igual que en la pantalla principal: con la pantalla oscura/apagada, el
   // primer toque solo despierta, no cuenta como eleccion
+  // seit 6.79: Wischen in eine beliebige Richtung bricht die Auswahl ab. Entschieden
+  // wird deshalb erst beim Loslassen: kleine Bewegung = Tap (obere/untere Haelfte),
+  // grosse Bewegung = abbrechen, dazwischen = ignoriert.
   if (tripChoiceOpen) {
+    static int16_t tcX0 = 0, tcY0 = 0, tcXl = 0, tcYl = 0;
+    static bool tcWasDark = false;
+    static uint32_t tcT0 = 0;
     if (pressed && !wasPressed) {
-      bool wasDark = screenDark || screenOff;
+      tcWasDark = screenDark || screenOff;
       lastInteract = millis();
       screenOff = false;
-      if (!wasDark) tripChoiceTap(x, y);
+      tcX0 = tcXl = x; tcY0 = tcYl = y; tcT0 = millis();
+    } else if (pressed) {
+      tcXl = x; tcYl = y;
+      lastInteract = millis();
+    } else if (wasPressed) {  // losgelassen
+      lastInteract = millis();
+      int dx = tcXl - tcX0, dy = tcYl - tcY0;
+      if (!tcWasDark) {
+        if (abs(dx) > 60 || abs(dy) > 60) {
+          tripChoiceOpen = false;  // abgebrochen, zurueck zum Hauptbildschirm
+        } else if (abs(dx) < 40 && abs(dy) < 40 && millis() - tcT0 < 1500) {
+          tripChoiceTap(tcX0, tcY0);
+        }
+      }
     }
     wasPressed = pressed;
     return;
@@ -1697,6 +1843,44 @@ void onSwipe(int dir) {
   }
 }
 
+// seit 7.06: Trefferzonen der Zauberbeeren-Auswahl (2x2 Buttons, gezeichnet in renderBerryChoice: x 83..212 / 253..382, y 166..225 / 266..325).
+// Rueckgabe: 0..3 = Wert (Hunger, Freude, Energie, Hygiene); -1 = schmaler Streifen zwischen den Zonen: der Tipp tut nichts, die Auswahl bleibt offen;
+// -2 = ausserhalb des Bandes (Titel, Fusszeile): zurueck, ohne Beere.
+// Vorher galt nur der Button selbst (61 px = 5,8 mm hoch, kleiner als eine Fingerkuppe), jeder Tipp daneben schloss die Auswahl. Jetzt ist jede Zone 100 px = 9,5 mm hoch:
+// zur Mitte hin 12 px Rand um den Button (dazwischen bleibt ein Streifen von 16 px, der nichts tut: ein Tipp genau zwischen zwei Buttons verbraucht keine Beere),
+// nach oben/unten 28 px (dort wuerde ein Tipp daneben die Auswahl schliessen) und seitlich wie bisher bis zum Rand.
+int berryPickAt(int16_t x, int16_t y) {
+  if (y < 138 || y > 353) return -2;
+  int row = (y <= 237) ? 0 : (y >= 254 ? 1 : -1);   // Zeile 1: 138..237, Streifen 238..253, Zeile 2: 254..353
+  int col = (x <= 224) ? 0 : (x >= 241 ? 1 : -1);   // links: ..224, Streifen 225..240, rechts: 241..
+  if (row < 0 || col < 0) return -1;
+  return row * 2 + col;
+}
+
+// seit 7.07: Trefferzonen der Statuskarte, Seite 4 (Fortschritt: "Jetzt entwickeln!" / "Verabschieden") und Seite 5 (Ausflug: "Zauberbeere essen", "Ausflug starten").
+// Die gezeichneten Buttons sind unveraendert (Seite 4: x 96..369, y 254..293; Seite 5: Beere x 96..369, y 200..239, Ausflug x 96..369, y 250..329); nur die Zonen sind groesser.
+// Vorher traf nur ein Tipp knapp auf den Button (Seite 4 und Beere je 41 px = 3,9 mm hoch, kleiner als eine Fingerkuppe), jeder Tipp daneben schloss die Statuskarte.
+//   Seite 4: x 80..386, y 244..310 (307 x 67 px = 29,3 x 6,4 mm). Die Beschriftung darueber (y 230..243) und "Pflegefehler" darunter (y 312..325) bleiben frei.
+//   Seite 5: Beere x 80..386, y 186..243 (58 px = 5,5 mm; die drei Textzeilen oben reichen bis y 180). Streifen x 80..386, y 244..249 (6 px): der Tipp tut nichts,
+//            die Karte bleibt offen, kein Ton. Ausflug unveraendert x 96..370, y 250..330.
+// Die Bedingungen (Pokemon bereit, nicht im Schlaf usw.) pruefen die Aufrufer wie bisher; diese Funktion liefert nur, in welche Zone der Tipp faellt.
+#define CZ_NONE  0
+#define CZ_EVO   1   // Seite 4: Entwickeln bzw. Verabschieden
+#define CZ_BERRY 2   // Seite 5: Zauberbeere essen
+#define CZ_GAP   3   // Seite 5: Streifen zwischen Beere und Ausflug
+#define CZ_TRIP  4   // Seite 5: Ausflug starten
+int cardZoneAt(int page, int16_t x, int16_t y) {
+  if (page == 3) return (x >= 80 && x <= 386 && y >= 244 && y <= 310) ? CZ_EVO : CZ_NONE;
+  if (page == 4) {
+    if (x >= 80 && x <= 386) {
+      if (y >= 186 && y <= 243) return CZ_BERRY;
+      if (y >= 244 && y <= 249) return CZ_GAP;
+    }
+    if (x >= 96 && x <= 370 && y >= 250 && y <= 330) return CZ_TRIP;
+  }
+  return CZ_NONE;
+}
+
 void onTap(int16_t x, int16_t y) {
   // Serial.printf("TOUCH %d %d\n", x, y);  // diagnostico (silenciado: satura el log)
   if (clockPeekOpen) return;  // solo el hold (arriba/abajo) hace algo aqui; un tap normal no
@@ -1777,9 +1961,8 @@ void onTap(int16_t x, int16_t y) {
   if (cardOpen) {
     if (cardPage == 4 && berryResultOpen) return;  // se cierra solo, ignorar toques
     if (cardPage == 4 && tripBerryChoiceOpen) {
-      int which = -1;
-      if (y >= 166 && y <= 226) which = (x < 213) ? 0 : (x >= 253 ? 1 : -1);        // seit 6.58 16 px tiefer (vorher 150..210)
-      else if (y >= 266 && y <= 326) which = (x < 213) ? 2 : (x >= 253 ? 3 : -1);   // vorher 250..310
+      int which = berryPickAt(x, y);   // seit 7.06 (vorher exakt die Buttons: y 166..226 / 266..326, x < 213 / >= 253; jeder andere Tipp schloss die Auswahl)
+      if (which == -1) return;         // Streifen zwischen den Zonen: nichts tun, die Auswahl bleibt offen (kein Ton, die Beere bleibt erhalten)
       if (which >= 0) {
         pet.eatMagicBerry((uint8_t)which);
         sfxPlay(SFX_CLEAN);  // mismo tono que el bano/limpieza
@@ -1787,26 +1970,35 @@ void onTap(int16_t x, int16_t y) {
         berryResultWhich = (uint8_t)which;
         berryResultUntil = millis() + 3000;
       }
-      tripBerryChoiceOpen = false;
+      tripBerryChoiceOpen = false;     // which == -2: ausserhalb des Bandes (Titel, Fusszeile) -> zurueck, ohne Beere
       return;
     }
     if (cardPage == 0 && y < 84) openKeyboard();  // tocar el nombre = renombrar
-    else if (cardPage == 3 && pet.canEvolveNow() && y >= 254 && y <= 294 && x >= 96 && x <= 370) {
+    else if (cardPage == 3 && pet.farDeclinedOnceValue() && pet.canFarewellNow() &&
+             cardZoneAt(3, x, y) == CZ_EVO) {   // seit 7.07 groessere Zone (vorher y 254..294, x 96..370)
+      // seit 6.82: Button "Verabschieden" (nach einmal abgelehnter Frage): oeffnet dieselbe Entscheidung wie der goldene Knopf
+      cardOpen = false;
+      choiceKind = 2;
+      choiceUntil = millis() + 12000;
+    }
+    else if (cardPage == 3 && pet.canEvolveNow() && cardZoneAt(3, x, y) == CZ_EVO) {   // seit 7.07 groessere Zone (vorher y 254..294, x 96..370)
       // tocar el aviso verde "Ready to evolve!": abre el dialogo aunque el
       // boton automatico ya no aparezca (se rechazo una vez)
       cardOpen = false;
       choiceKind = 1;
       choiceUntil = millis() + 12000;
-    } else if (cardPage == 1 && y >= 285 && y <= 355 && x >= 67 && x <= 399) {
-      // Tastenzeile (6.28): Training x 70-194, Pille 206-260, Kampf 272-396,
-      // je 3 px Toleranz; die Luecken dazwischen sind tote Zone (kein Treffer)
-      if (x >= 67 && x <= 197) { cardOpen = false; startSack(); }          // TRAINING
-      else if (x >= 203 && x <= 263) { cardOpen = false; startPokeSearch(); }  // Bluetooth-Pille
-      else if (x >= 269 && x <= 399) { cardOpen = false; startBattle(); }   // KAMPF
-    } else if (cardPage == 1 && y > 355 && y < 385) {
-      // zona muerta: no hace nada, separa el boton ampliado del area de
+    } else if (cardPage == 1 && y >= 274 && y <= 360 && x >= 67 && x <= 399) {
+      // Tastenzeile (Seite 2). Gezeichnet (unveraendert): Training x 70..193, Bluetooth-Pille x 206..259, Kampf x 272..395, alle y 300..339.
+      // seit 7.08: Zone y 274..360 (87 px = 8,3 mm, vorher y 285..355 = 71 px); Training x 67..182 (116 px), Bluetooth x 188..277 (90 px = 8,6 mm, vorher
+      // x 203..263 = 61 px, schmaler als eine Fingerkuppe), Kampf x 283..399 (117 px). Dazwischen je 5 px Luecke (x 183..187 und 278..282): der Tipp tut
+      // nichts, die Karte bleibt offen. Die Gewichtszeile darueber (Zeichenzelle y 244..259) bleibt frei.
+      if (x >= 67 && x <= 182) { cardOpen = false; startSack(); }          // TRAINING
+      else if (x >= 188 && x <= 277) { cardOpen = false; startPokeSearch(); }  // Bluetooth-Pille
+      else if (x >= 283 && x <= 399) { cardOpen = false; startBattle(); }   // KAMPF
+    } else if (cardPage == 1 && y > 360 && y < 385) {
+      // zona muerta (seit 7.08 y 361..384, vorher 356..384): no hace nada, separa el boton ampliado del area de
       // "volver" de mas abajo para evitar toques accidentales
-    } else if (cardPage == 4 && y >= 200 && y <= 240 && x >= 96 && x <= 370) {
+    } else if (cardPage == 4 && cardZoneAt(4, x, y) == CZ_BERRY) {   // seit 7.07 groessere Zone (vorher y 200..240, x 96..370)
       if (choiceKind) {
         sleepMsgId = S_NOT_YET; sleepMsgUntil = millis() + 2500;
         sfxPlay(SFX_DENY);
@@ -1821,7 +2013,9 @@ void onTap(int16_t x, int16_t y) {
         sfxPlay(SFX_DENY);
         cardOpen = false;
       }
-    } else if (cardPage == 4 && y >= 250 && y <= 330 && x >= 96 && x <= 370) {
+    } else if (cardPage == 4 && cardZoneAt(4, x, y) == CZ_GAP) {
+      // seit 7.07: schmaler Streifen zwischen "Zauberbeere essen" und "Ausflug starten": der Tipp tut nichts (die Karte bleibt offen, kein Ton)
+    } else if (cardPage == 4 && cardZoneAt(4, x, y) == CZ_TRIP) {
       cardOpen = false;
       openTripChoice();
     } else {
@@ -1902,6 +2096,7 @@ void onTap(int16_t x, int16_t y) {
   }
   if (pet.isEgg()) {
     pet.eggTap();
+    eggWobbleTap(millis());  // seit 6.89: Ei wackelt sofort
     eggHeartAt[eggHeartIdx++ % 3] = millis();  // nur Optik: das Spiel-Herz dauert 0,3 s, B zeigt die volle Animation
     sfxPlay(pet.eggCracks() <= 10 ? SFX_HIT_STRONG : SFX_MISS);  // tief -> hell
     return;
@@ -1983,6 +2178,10 @@ void onTap(int16_t x, int16_t y) {
   if (inPetZone(x, y)) {
     Serial.println("PET");
     if (pet.caress()) sfxPlay(SFX_HEART);
+    // seit 7.01: bei voller Bindung zusaetzlich die kurze Herz-Animation (auch wenn das Streicheln gerade nicht geht, z. B. Abklingzeit).
+    // Klappt das Streicheln, kommt das uebliche Herz (Optik A: Sprite, Optik B: aufsteigendes Herz) wie gewohnt dazu.
+    // seit 7.03: nur, solange kein Grundwert im roten Balkenbereich (< 25) liegt (passt nicht zum Pflegezustand); das uebliche Herz bleibt wie bisher
+    if (pet.bond >= 100 && !pet.anyStatRed() && !pet.sleeping && !pet.napping() && !pet.evolving()) startBondHearts();
   }
 }
 
@@ -3629,6 +3828,10 @@ void graveSpine(int x, int y, bool night) {
   }
 }
 
+// seit 7.14: so oft (in ms) wuerfeln die Fenster des Spukhauses neu, ob sie leuchten. Bis 7.13 waren es 160 ms, das wirkte hektisch
+// (tags schaltete jedes Fenster etwa 3-mal pro Sekunde um); bei 1500 ms sind es tags etwa alle 3 s, nachts etwa alle 8 s.
+#define HOUSE_FLICKER_MS 1500
+
 void drawGraveyardB(uint32_t now, bool night, int h, uint16_t top, uint16_t bot, uint16_t soil) {
   auto skyAt = [&](int y) { return lerp565(top, bot, y < 0 ? 0 : y, HORIZON); };
   const int B = HORIZON + 2;
@@ -3663,7 +3866,7 @@ void drawGraveyardB(uint32_t now, bool night, int h, uint16_t top, uint16_t bot,
   uint16_t win = night ? C565(0xff, 0xd0, 0x70) : C565(0xd8, 0xc0, 0x80);
   static const int16_t WN[5][2] = { { 256, 56 }, { 262, 28 }, { 274, 24 }, { 290, 24 }, { 303, 24 } };   // x, height above the base
   for (int i = 0; i < 5; i++) {
-    int flick = volNoise((int)(now / 160) + i * 7, 85);                         // some windows flicker out for a beat
+    int flick = volNoise((int)(now / HOUSE_FLICKER_MS) + i * 7, 85);            // some windows flicker out for a beat
     if (flick < (night ? 26 : 90)) continue;
     sg->fillRect(WN[i][0] + HX, B - WN[i][1], 5, 7, i == 1 ? C565(0xa8, 0x80, 0xff) : win);
   }
@@ -3775,6 +3978,13 @@ uint8_t biomeFor(int16_t dex) {
   if (DEX_TBL[dex].type == TYPE_DARK) return BIO_FOREST;  // Unlicht lebt im Wald (A und B; ab 6.21)
   uint8_t b = DEX_TBL[dex].biome;
   return b < 6 ? b : 0;
+}
+
+// seit 6.88: Landschaft der Hauptszene. Ein Ei liegt gleich im Bioma der Art, die schluepfen wird
+// (eggDex() = bereits ausgewuerfelte Art). biomeFor() liefert in Look A nie 6 (Friedhof) und bei
+// ungueltigem Dex 0 (Wiese); drawScene() faengt zusaetzlich Werte ausserhalb des Look-Bereichs ab.
+uint8_t petBiome() {
+  return biomeFor(pet.isEgg() ? pet.eggDex() : pet.speciesId);
 }
 
 // Himmel je Bioma leicht einfaerben (B)
@@ -3964,6 +4174,122 @@ void renderStarterSelect() {
   gfx->flush();
 }
 
+// ---- seit 6.89: das Ei schaukelt (zufaellig von selbst und sofort bei jedem Antippen) ----
+// Federmodell: Neigung eggAng (Grad) um den Fusspunkt des Eis mit Daempfung. Ein Stoss setzt die
+// Winkelgeschwindigkeit eggVel (Richtung und Staerke zufaellig). Dichtes Antippen addiert die Stoesse,
+// die Neigung bleibt auf +-EGG_WOB_MAX begrenzt, ein Hopser laeuft nie doppelt gleichzeitig.
+// Von selbst startet alle 2,2 bis 4,8 s eine Bewegung (nie dieselbe zweimal hintereinander):
+// 0 = Hopser, dann Wackeln; 1 = zweimal hoch huepfen, dann Wackeln; 2 = nur Wackeln.
+#define EGG_WOB_OMEGA 15.708f   // 2*pi / 0,40 s Schwingdauer
+#define EGG_WOB_ZETA 0.21f      // Daempfung: klingt in rund 1 s ab
+#define EGG_WOB_MAX 13.0f       // groesste Neigung in Grad
+static float eggAng = 0, eggVel = 0;
+static uint32_t eggWobLast = 0, eggWobRng = 1, eggNextAuto = 0, eggHopStart = 0, eggKickAt = 0;
+static uint8_t eggHopKind = 0;      // 0 keiner, 1 ein Hopser (300 ms, 10 px), 2 zwei Hopser (680 ms, 12 px), 3 kleiner Tap-Hopser (260 ms, 6 px)
+static int8_t eggPrevVar = -1, eggKickSign = 1;
+static float eggKickAmp = 0;
+static uint32_t eggRand() { eggWobRng ^= eggWobRng << 13; eggWobRng ^= eggWobRng >> 17; eggWobRng ^= eggWobRng << 5; return eggWobRng; }
+static uint16_t eggHopDur() { return eggHopKind == 1 ? 300 : eggHopKind == 2 ? 680 : eggHopKind == 3 ? 260 : 0; }
+
+static void eggKick(float ampDeg, int sign) {
+  eggVel += sign * ampDeg * EGG_WOB_OMEGA;
+  float vmax = EGG_WOB_MAX * EGG_WOB_OMEGA;
+  if (eggVel > vmax) eggVel = vmax;
+  if (eggVel < -vmax) eggVel = -vmax;
+}
+
+// frisch betreten (Pause > 0,4 s zwischen zwei Aufrufen, z. B. neues Ei): Zustand zuruecksetzen
+static void eggWobbleInit(uint32_t t) {
+  if (eggWobLast != 0 && (uint32_t)(t - eggWobLast) <= 400) return;
+  eggAng = eggVel = 0; eggHopKind = 0; eggKickAt = 0; eggPrevVar = -1;
+  eggWobRng = galHash32(t ^ 0x9E3779B9u) | 1u;
+  eggNextAuto = t + 800 + eggRand() % 1200;
+  eggWobLast = t;
+}
+
+// Antippen des Eis: sofort anstossen (zufaellige Richtung/Staerke), mit etwas Glueck ein kleiner Hopser
+void eggWobbleTap(uint32_t t) {
+  eggWobbleInit(t);
+  eggKick(6.0f + (float)(eggRand() % 5), (eggRand() & 1) ? 1 : -1);
+  if ((uint32_t)(t - eggHopStart) >= eggHopDur() && eggRand() % 100 < 35) { eggHopKind = 3; eggHopStart = t; }
+  eggNextAuto = t + 2200 + eggRand() % 2600;
+}
+
+// einmal je Bild: Zustand fortschreiben; liefert Neigung (Grad) und Anhebung (px)
+static void eggWobbleStep(uint32_t t, float &ang, int &lift) {
+  eggWobbleInit(t);
+  uint32_t dt = t - eggWobLast; if (dt > 60) dt = 60;
+  eggWobLast = t;
+  if (eggKickAt && (int32_t)(t - eggKickAt) >= 0) { eggKick(eggKickAmp, eggKickSign); eggKickAt = 0; }
+  if ((int32_t)(t - eggNextAuto) >= 0) {
+    int v = (int)(eggRand() % 3);
+    if (v == eggPrevVar) v = (v + 1 + (int)(eggRand() % 2)) % 3;
+    eggPrevVar = (int8_t)v;
+    eggKickAmp = 7.0f + (float)(eggRand() % 5); eggKickSign = (eggRand() & 1) ? 1 : -1;
+    if (v == 2) eggKick(eggKickAmp, eggKickSign);
+    else {
+      if ((uint32_t)(t - eggHopStart) >= eggHopDur()) { eggHopKind = (uint8_t)(v == 0 ? 1 : 2); eggHopStart = t; }
+      eggKickAt = t + (v == 0 ? 300u : 680u);
+    }
+    eggNextAuto = t + 2200 + eggRand() % 2600;
+  }
+  for (uint32_t done = 0; done < dt; ) {          // Schritte zu je 5 ms
+    uint32_t st = (dt - done > 5) ? 5 : dt - done; done += st;
+    float h = st * 0.001f;
+    eggVel += (-EGG_WOB_OMEGA * EGG_WOB_OMEGA * eggAng - 2.0f * EGG_WOB_ZETA * EGG_WOB_OMEGA * eggVel) * h;
+    eggAng += eggVel * h;
+    if (eggAng > EGG_WOB_MAX) { eggAng = EGG_WOB_MAX; if (eggVel > 0) eggVel = 0; }
+    if (eggAng < -EGG_WOB_MAX) { eggAng = -EGG_WOB_MAX; if (eggVel < 0) eggVel = 0; }
+  }
+  lift = 0;
+  uint32_t tt = t - eggHopStart;
+  if (eggHopKind && tt < eggHopDur()) {
+    float hs;
+    if (eggHopKind == 1) hs = 10.0f * sinf(3.14159f * tt / 300.0f);
+    else if (eggHopKind == 2) hs = 12.0f * sinf(3.14159f * (tt % 340) / 340.0f);
+    else hs = 6.0f * sinf(3.14159f * tt / 260.0f);
+    lift = (int)(hs + 0.5f);
+  } else eggHopKind = 0;
+  if (fabsf(eggAng) < 0.25f && fabsf(eggVel) < 4.0f) { eggAng = 0; eggVel = 0; }   // zur Ruhe gekommen
+  ang = eggAng;
+}
+
+// Das Ei samt Rissen, geneigt um den Fusspunkt und angehoben. Fast aufrecht: normal zeichnen.
+// Sonst jedes Sprite-Pixel als (s+1)-Block an der gedrehten Stelle (keine Luecken, ca. 700 Rechtecke).
+void drawEggWobble(int x, int y, int s) {
+  float ang; int lift;
+  eggWobbleStep(millis(), ang, lift);
+  bool crack1 = pet.eggCracks() >= 5, crack2 = pet.eggCracks() >= 10;
+  if (fabsf(ang) < 0.6f) {
+    drawMap(SPR_EGG, SPRITE_H, x, y - lift, s, false);
+    if (crack1) for (auto &c : CRACK1) gfx->fillRect(x + c[0] * s, y - lift + c[1] * s, s, s, INK_K);
+    if (crack2) for (auto &c : CRACK2) gfx->fillRect(x + c[0] * s, y - lift + c[1] * s, s, s, INK_K);
+    return;
+  }
+  float a = ang * 3.14159f / 180.0f, ca = cosf(a), sa = sinf(a);
+  const float px = x + 16.5f * s, py = y + 29.0f * s;     // Fusspunkt: Unterkante des Eis
+  int hb = (s + 1) / 2;
+  for (int r = 0; r < SPRITE_H; r++) {
+    for (int c = 0; c < 32; c++) {
+      char ch = SPR_EGG[r][c];
+      if (ch == '.') continue;
+      float rx = x + c * s + s * 0.5f - px, ry = y + r * s + s * 0.5f - py;
+      int nx = (int)lroundf(px + ca * rx - sa * ry), ny = (int)lroundf(py + sa * rx + ca * ry) - lift;
+      gfx->fillRect(nx - hb, ny - hb, s + 1, s + 1, spriteColor(ch));
+    }
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    if (pass == 0 ? !crack1 : !crack2) continue;
+    const uint8_t (*cr)[2] = pass == 0 ? CRACK1 : CRACK2;
+    int n = pass == 0 ? (int)(sizeof(CRACK1) / sizeof(CRACK1[0])) : (int)(sizeof(CRACK2) / sizeof(CRACK2[0]));
+    for (int i = 0; i < n; i++) {
+      float rx = x + cr[i][0] * s + s * 0.5f - px, ry = y + cr[i][1] * s + s * 0.5f - py;
+      int nx = (int)lroundf(px + ca * rx - sa * ry), ny = (int)lroundf(py + sa * rx + ca * ry) - lift;
+      gfx->fillRect(nx - hb, ny - hb, s + 1, s + 1, INK_K);
+    }
+  }
+}
+
 void render() {
   if (pet.awaitingStarter()) {  // primera partida: elegir inicial (prioridad total)
     renderStarterSelect();
@@ -4054,7 +4380,7 @@ void render() {
   gNight = pet.sleeping || h < 6 || h >= 20;
   // drawScene cubre los 466x466 completos: sin fillScreen(NEGRO) previo para
   // que un flush DMA solapado nunca capture negro a medias (anti-parpadeo)
-  drawScene(pet.isEgg() ? 0 : biomeFor(pet.speciesId), millis(), gNight);
+  drawScene(petBiome(), millis(), gNight);  // seit 6.88: auch das Ei im Bioma seiner Art
 
   if (pet.ceremony) {
     const DexEntry &d = DEX_TBL[pet.speciesId];
@@ -4141,11 +4467,7 @@ void render() {
   if (pet.isEgg()) {
     drawHeader(T(S_EGG_HDR), inkColor(), eggMsg());
     int s = 5, x = CX - 16 * s, y = PET_CY - 16 * s;
-    drawMap(SPR_EGG, SPRITE_H, x, y, s, false);
-    if (pet.eggCracks() >= 5)
-      for (auto &c : CRACK1) gfx->fillRect(x + c[0] * s, y + c[1] * s, s, s, INK_K);
-    if (pet.eggCracks() >= 10)
-      for (auto &c : CRACK2) gfx->fillRect(x + c[0] * s, y + c[1] * s, s, s, INK_K);
+    drawEggWobble(x, y, s);  // seit 6.89: Ei samt Rissen, schaukelt von selbst und bei jedem Tap
     if (LOOK_B) {  // B: jeder Tap laesst ein Herz ueber dem Ei aufsteigen (bis zu drei gleichzeitig)
       uint32_t nowH = millis();
       for (int k = 0; k < 3; k++)
@@ -4175,14 +4497,15 @@ void render() {
     drawHeader(name, gNight ? UI_INK_NIGHT : UI_INK, statusMsg());
     drawStreakBadge();
     drawPet();
+    drawGlitter(true);  // seit 6.84 Hauptspielschirm; seit 6.87 ohne Funken, die in die Leiste ragen wuerden
     if (LOOK_B) drawEatFoodB();
     drawBath();
     drawPoops();
+    drawBondHearts();   // seit 7.01: Herz-Animation beim Antippen bei voller Bindung (vor der unteren Leiste, damit nichts in sie ragt)
     // panel inferior: base limpia para barras y botones sobre el paisaje
     gfx->fillRect(0, 312, 466, 154, gNight ? UI_BG_NIGHT : UI_BG_DAY);
     drawBars();
     drawButtons();
-    drawCelebration();
     if (pet.achvCount == 0) {  // Medaillen/Meilensteine haben absoluten Vorrang: waehrenddessen keine der drei Buttons
       if (pet.canRunawayNow()) drawRunawayButton();          // CTA sombrio: escapada (abandono) -- maxima prioridad tras los logros
       else if (pet.wantEvolveButton()) drawEvolveButton();   // CTA rojo: evolucionar
@@ -4200,6 +4523,8 @@ void render() {
       gfx->print("Zz");
     }
   }
+  // seit 6.99: die Meldung (Medaille, Meilenstein, Streak, Alters-Rekord, Stufe) wird NACH dem Zzz gezeichnet und liegt damit darueber
+  if (!pet.isEgg()) drawCelebration();
 
   // selector de comida
   if (feedMenuUntil) {
@@ -4684,16 +5009,66 @@ uint16_t battleDamage(uint16_t atk, uint16_t def, uint8_t atkType, uint8_t defTy
   return (uint16_t)dmg;
 }
 
-// el sobrepeso (>=67, igual que en la ficha) resta 40% a Defensa y Velocidad
-// solo dentro del combate; en la ficha de kampfwerte se sigue mostrando el
-// valor real sin este malus
+// Kampf-Malus: Uebergewicht (>=67, wie in der Ficha) ODER Erschoepfung
+// (Energie < 25, wie der Statustext "Erschoepft...", seit 6.79) -- beides
+// wirkt gleich und stapelt sich nicht: DEF und SPD zaehlen nur zu 75 % (bis 6.87: 60 %), die
+// eigene Fehlschlagchance steigt, gegnerische Treffer sind manchmal staerker (30 %, bis 6.87: 50 %).
+// Nur im Kampf; die Kampfwerte-Anzeige zeigt weiter die echten Werte.
+bool battleExhausted() { return pet.energy < 25; }
+bool battleHandicap() { return pet.weight >= OVERWEIGHT_FROM || battleExhausted(); }
+// seit 6.96: Glitzer-Bonus im Kampf, solange das Pokemon beim Kampfstart glitzert (pet.glittering(), battleGlitter):
+//   1) ATK +5 %   2) DEF und SPD +5 % (nach dem Malus gerechnet: bei Uebergewicht/Erschoepfung 75 % x 105 %)
+//   3) eigener Fehlschlag 5 Prozentpunkte niedriger (10->5, 30->25, 50->45)
+//   4) Glitzer-Treffer: eigener Treffer mit 15 % Wahrscheinlichkeit 1,5-facher Schaden
+//   5) Glitzer-Schild: gegnerische Angriffe gehen mit 15 % (bis 6.97: 20 %) statt 10 % daneben (Optik: goldene Blase)
+#define GLITTER_ATK_PCT 105
+#define GLITTER_DEFSPE_PCT 105
+#define GLITTER_OWN_MISS_LESS 5
+#define GLITTER_CRIT_PCT 15
+#define GLITTER_ENEMY_MISS 15   // seit 6.98: 15 % (6.96/6.97: 20 %)
+// seit 7.01: Herz-Bonus im Kampf bei voller Bindung (pet.bond >= 100 beim Kampfstart, battleHeart; seit 7.03 zusaetzlich: kein Grundwert unter 25 beim Kampfstart):
+//   1) Herzschild: gegnerische Angriffe gehen mit 10 % zusaetzlich daneben (rosa Blase mit Herzen)
+//   2) Herzangriff: eigener Treffer mit 10 % Wahrscheinlichkeit 1,4-facher Schaden (grosses Herz als Geschoss, Herzenausbruch)
+// Zusammen mit dem Glitzer-Bonus: EIN Wurf pro Angriff (battleBonusRoll), zwei Toepfe nebeneinander -- Herz und Glitzern treffen nie im selben Angriff
+// zusammen, jeder behaelt seine volle Chance. Gegnerischer Angriff: 0..9 Herzschild, danach der normale Fehlschlag (10 %) bzw. das Glitzer-Schild (15 %).
+// Eigener Treffer: 0..14 Glitzer-Treffer (nur mit Glitzern), danach 10 Punkte Herzangriff (nur mit Herz). Gesamtchance gegnerischer Angriff
+// ohne Treffer: ohne Bonus 10 %, Glitzern 15 %, Herz 20 %, beides 25 %
+#define HEART_SHIELD_PCT 10
+#define HEART_ATK_PCT 10
+#define HEART_DMG_NUM 14   // Herzangriff: Schaden x 14 / 10 = x 1,4
+#define HEART_DMG_DEN 10
+#define HFX_PINK  C565(255, 92, 140)     // Herz-Effekte (Kampf und Hauptbildschirm): Fuellung
+#define HFX_DARK  C565(206, 44, 96)      // Rand
+#define HFX_LIGHT C565(255, 170, 198)    // helles Rosa (Schweif)
+#define HFX_WHITE C565(255, 228, 240)    // Glanz, Blitz
+bool battleRollGlitterCrit() { return battleGlitter && battleBonusRoll < GLITTER_CRIT_PCT; }
+bool battleRollHeartHit() { return battleHeart && !battleRollGlitterCrit() && battleBonusRoll < (battleGlitter ? GLITTER_CRIT_PCT : 0) + HEART_ATK_PCT; }
+uint16_t battleEffAtk() {
+  uint16_t a = pet.atkStat();
+  return battleGlitter ? (uint16_t)((uint32_t)a * GLITTER_ATK_PCT / 100) : a;
+}
 uint16_t battleEffDef() {
   uint16_t d = pet.defStat();
-  return (pet.weight >= OVERWEIGHT_FROM) ? (uint16_t)(d * 3 / 5) : d;
+  if (battleHandicap()) d = (uint16_t)(d * 3 / 4);
+  return battleGlitter ? (uint16_t)((uint32_t)d * GLITTER_DEFSPE_PCT / 100) : d;
 }
 uint16_t battleEffSpe() {
   uint16_t s = pet.speStat();
-  return (pet.weight >= OVERWEIGHT_FROM) ? (uint16_t)(s * 3 / 5) : s;
+  if (battleHandicap()) s = (uint16_t)(s * 3 / 4);
+  return battleGlitter ? (uint16_t)((uint32_t)s * GLITTER_DEFSPE_PCT / 100) : s;
+}
+// Fehlschlagchance in Prozent. Normal 10 %. Eigener Angriff: Erschoepfung oder Gewicht 100 -> 50 %, Uebergewicht 67-99 -> 30 %
+// (seit 6.88; nicht gestapelt); mit Glitzern 5 Punkte weniger. Gegnerischer Angriff: mit Glitzern 15 % (Glitzer-Schild, seit 6.98; vorher 20 %).
+int battleMissChance(bool weAttack) {
+  int m = 10;
+  if (weAttack) {
+    if (pet.weight == 100 || battleExhausted()) m = 50;
+    else if (pet.weight >= OVERWEIGHT_FROM) m = 30;
+    if (battleGlitter) m = (m > GLITTER_OWN_MISS_LESS) ? m - GLITTER_OWN_MISS_LESS : 0;
+  } else if (battleGlitter) {
+    m = GLITTER_ENEMY_MISS;
+  }
+  return m;
 }
 
 // Pokemon-Suche per Bluetooth-Pille (Statusseite 2). Reagiert in den
@@ -4784,6 +5159,13 @@ void startBattle() {
   battleOver = false;
   battleWon = false;
   battleBlockedHits = 0;
+  battleGlitter = pet.glittering();   // seit 6.96: Glitzer-Bonus fuer diesen Kampf festhalten (vor der Reihenfolge, SPD zaehlt mit)
+  battleHeart = (pet.bond >= 100 && !pet.anyStatRed());    // seit 7.01: Herz-Bonus bei voller Bindung, beim Start festgehalten; seit 7.03 nur, solange kein Grundwert unter 25 liegt
+  battleHeartShield = false;
+  battleBonusRoll = 0;
+  if (battleGlitter) pet.glitterFightUsed();   // seit 6.99: zaehlt als Kampf mit Bonus; seit 7.09: die ersten drei sind sicher, danach endet das Glitzern nach jedem Kampf mit 40 % (der Bonus gilt in diesem Kampf noch)
+  battleWillMiss = false;
+  battleFx = 0;
   battlePhase = 0;
   // el mas rapido ataca primero
   battleTurn = (battleOppSpe > battleEffSpe()) ? 1 : 0;
@@ -4800,31 +5182,40 @@ void stepBattle() {
   if (battlePhase == 0) {  // pausa antes de lanzar
     battlePhase = 1;
     battlePhaseUntil = now + 550;  // tiempo de vuelo del proyectil
+    // seit 6.96: beim Abschuss gewuerfelt (Schild-Optik). Seit 7.01 zusaetzlich der Bonus-Wurf (siehe HEART_SHIELD_PCT)
+    battleBonusRoll = (uint8_t)random(100);
+    battleHeartShield = false;
+    if (battleTurn == 0) {
+      battleWillMiss = random(100) < battleMissChance(true);
+    } else {   // gegnerischer Angriff: erst der Herzschild-Topf, dann der normale Fehlschlag bzw. das Glitzer-Schild
+      int hp = battleHeart ? HEART_SHIELD_PCT : 0;
+      battleHeartShield = battleBonusRoll < hp;
+      battleWillMiss = battleBonusRoll < hp + battleMissChance(false);
+    }
+    battleFx = 0;
   } else if (battlePhase == 1) {  // el proyectil llega: aplica el golpe (o falla)
     bool weAttack = (battleTurn == 0);
-    // con sobrepeso el propio golpe falla mucho mas facil: 50% con
-    // sobrepeso normal (67-99), 80% si el peso esta exactamente en el
-    // tope (100) -- sustituye al 10% base, solo afecta al ataque PROPIO
-    int missChance = 10;
-    if (weAttack) {
-      if (pet.weight == 100) missChance = 80;
-      else if (pet.weight >= OVERWEIGHT_FROM) missChance = 50;
-    }
-    bool missed = random(100) < missChance;
+    // Fehlschlagchance (Uebergewicht/Erschoepfung/Glitzern) siehe battleMissChance(); gewuerfelt wird seit 6.96 beim Abschuss
+    bool missed = battleWillMiss;
+    battleFx = 0;
     if (missed) {
       battleLastHit = 0;
-      if (!weAttack) battleBlockedHits++;  // el rival fallo contra nosotros: lo abrimos
+      if (!weAttack) { battleBlockedHits++; if (battleHeartShield) battleFx = 3; else if (battleGlitter) battleFx = 1; }  // el rival fallo contra nosotros: lo abrimos (seit 6.96: mit Glitzern = Glitzer-Schild; seit 7.01: Herzschild = 3)
       sfxPlay(SFX_MISS);
     } else {
       uint8_t atkType = DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type;
       uint8_t defType = DEX_TBL[weAttack ? battleOppDex : pet.speciesId].type;
-      uint16_t atk = weAttack ? pet.atkStat() : battleOppAtk;
+      uint16_t atk = weAttack ? battleEffAtk() : battleOppAtk;
       uint16_t def = weAttack ? battleOppDef : battleEffDef();
       uint16_t dmg = battleDamage(atk, def, atkType, defType);
-      // con sobrepeso, 10% de posibilidades de que el golpe del rival sea
+      // con sobrepeso/Erschoepfung: seit 6.88 30% de posibilidades (vorher 50%) de que el golpe del rival sea
       // inesperadamente fuerte (+50% de dano) -- para meterle tension
-      bool heavyHit = !weAttack && pet.weight >= OVERWEIGHT_FROM && random(100) < 50;
+      bool heavyHit = !weAttack && battleHandicap() && random(100) < 30;
       if (heavyHit) dmg = (uint16_t)(dmg * 3 / 2);
+      bool glitterCrit = weAttack && battleRollGlitterCrit();   // seit 6.96: Glitzer-Treffer (seit 7.01 aus dem gemeinsamen Bonus-Wurf)
+      bool heartHit = weAttack && battleRollHeartHit();         // seit 7.01: Herzangriff, nie zugleich mit dem Glitzer-Treffer
+      if (glitterCrit) { dmg = (uint16_t)(dmg * 3 / 2); battleFx = 2; }
+      else if (heartHit) { dmg = (uint16_t)((uint32_t)dmg * HEART_DMG_NUM / HEART_DMG_DEN); battleFx = 4; }
       uint16_t targetMax = weAttack ? battleOppMaxHp : battlePlayerMaxHp;
       if (weAttack) battleOppHp = (dmg >= battleOppHp) ? 0 : battleOppHp - dmg;
       else battlePlayerHp = (dmg >= battlePlayerHp) ? 0 : battlePlayerHp - dmg;
@@ -5062,7 +5453,7 @@ void drawBattleShot(uint8_t type, int cx, int cy, int d, uint32_t now) {
 
 // Aufprallfunke in Typfarbe (seit 6.65): kurzer Strahlenkranz am Ziel, p = 0..100 (Fortschritt), strong = harter Treffer.
 void drawBattleImpact(uint8_t type, int cx, int cy, int p, bool strong) {
-  static const uint16_t COL[17][2] = {
+  static const uint16_t COL[18][2] = {
     { C565(0xe8, 0xe8, 0xf0), C565(0xff, 0xff, 0xff) }, { C565(0xff, 0x8a, 0x20), C565(0xff, 0xd8, 0x50) },
     { C565(0x4a, 0x9c, 0xf0), C565(0xa8, 0xdc, 0xff) }, { C565(0x68, 0xd0, 0x48), C565(0xb8, 0xf0, 0x90) },
     { C565(0xff, 0xe8, 0x40), C565(0xff, 0xfb, 0xc8) }, { C565(0x4c, 0x9c, 0xd8), C565(0xe4, 0xf8, 0xff) },
@@ -5071,8 +5462,9 @@ void drawBattleImpact(uint8_t type, int cx, int cy, int p, bool strong) {
     { C565(0x98, 0xb8, 0x18), C565(0xd8, 0xe8, 0x50) }, { C565(0xa0, 0x8c, 0x6c), C565(0xc8, 0xb4, 0x94) },
     { C565(0x78, 0x58, 0xb0), C565(0xb0, 0x90, 0xe0) }, { C565(0x60, 0x90, 0xf8), C565(0xa0, 0xe8, 0xff) },
     { C565(0xa8, 0xd0, 0xf0), C565(0xff, 0xff, 0xff) }, { C565(0x90, 0x50, 0xd0), C565(0x32, 0x20, 0x54) },
-    { C565(0xb4, 0xbc, 0xcc), C565(0xe8, 0xee, 0xf8) } };
-  if (type > 16) type = 0;
+    { C565(0xb4, 0xbc, 0xcc), C565(0xe8, 0xee, 0xf8) },
+    { C565(0xff, 0x5c, 0x8c), C565(0xff, 0xe4, 0xf0) } };   // 17 = Herzangriff (seit 7.01), kein Pokemon-Typ
+  if (type > 17) type = 0;
   uint16_t c1 = COL[type][0], c2 = COL[type][1];
   int rad = 8 + p * (strong ? 44 : 30) / 100;
   int flash = (100 - p) * (strong ? 26 : 18) / 100;
@@ -5122,7 +5514,61 @@ void renderBattle() {
   if (battleOver) { playerAct = PMD_IDLE; oppAct = PMD_IDLE; }
 
   if (pmd.loaded && battlePlayerHp > 0) drawPmdAct(playerAct, px, groundY, now, true, false, 4, false);
+  if (weAttack && battlePhase == 2 && battleFx == 4) {   // seit 7.01: Herzangriff -- der getroffene Gegner pulsiert 420 ms lang rosa (zweimal auf und ab)
+    uint32_t el0 = battlePhaseUntil > now ? 900 - (battlePhaseUntil - now) : 900;
+    if (el0 < 420) { gPmdTintCol = C565(255, 150, 190); gPmdTintAmt = (uint8_t)(191.0f * (0.5f + 0.5f * cosf(el0 / 420.0f * 3.14159f * 3.0f))); }
+  }
   if (battlePmd.loaded && battleOppHp > 0) drawPmdActM(battlePmd, oppAct, ox, groundY, now, true, false, 4, true);
+  gPmdTintAmt = 0;
+
+  // seit 6.96: Glitzer-Bonus -- Funken um das eigene Pokemon, Schild-Blase bei abgewehrtem gegnerischem Schuss
+  int gbx = px, gby = groundY - 44, ghw = 40, ghh = 52;
+  if (pmd.loaded) pmdBoxInfo(pmd, playerAct, px, groundY, now, true, 4, gbx, gby, ghw, ghh);
+  if (battleGlitter && pmd.loaded && battlePlayerHp > 0 && !battleOver) drawBattleGlitter(gbx, gby, groundY + 18);
+  // seit 7.01: neben dem Glitzer-Schild (gold) der Herzschild (rosa, gleiche Geometrie und Zeiten); der Herzschild hat Vorrang, wenn beide im Kampf sind
+  bool heartShieldOn = battleHeart && !weAttack && pmd.loaded && ((battlePhase == 1 && battleHeartShield) || (battlePhase == 2 && battleFx == 3));
+  bool shieldOn = heartShieldOn || (battleGlitter && !weAttack && pmd.loaded && ((battlePhase == 1 && battleWillMiss && !battleHeartShield) || (battlePhase == 2 && battleFx == 1)));
+  int shCx = -1000;
+  if (shieldOn) {
+    int R = (int)sqrtf((float)(ghw * ghw + ghh * ghh)) + 24;
+    if (R < 80) R = 80;
+    if (R > 130) R = 130;
+    int dy = (groundY - 90) - gby;
+    int dxc = (R * R > dy * dy) ? (int)sqrtf((float)(R * R - dy * dy)) : 1;
+    shCx = gbx + dxc;                                           // Kontaktpunkt des Schusses auf der Blase
+    float sxs = ox - BATTLE_SHOT_START, exs = px;
+    float uc = (sxs - (shCx + 16)) / (sxs - exs);               // Anteil des Flugs bis zur Blase
+    if (uc < 0.05f) uc = 0.05f;
+    if (uc > 0.9f) uc = 0.9f;
+    int32_t remain = (int32_t)(battlePhaseUntil - now);
+    float ms;                                                   // ms seit dem Abschuss
+    float fout = 1.0f;
+    if (battlePhase == 1) {
+      if (remain < 0) remain = 0;
+      if (remain > 550) remain = 550;
+      ms = 550.0f - remain;
+    } else {
+      if (remain < 0) remain = 0;
+      if (remain > 900) remain = 900;
+      ms = 550.0f + (900 - remain);
+      fout = remain / 350.0f;
+      if (fout > 1.0f) fout = 1.0f;
+    }
+    float msContact = uc * 550.0f;
+    float fin = (ms - (msContact - 120.0f)) / 200.0f;
+    if (fin < 0) fin = 0;
+    if (fin > 1.0f) fin = 1.0f;
+    if (heartShieldOn) drawHeartShield(gbx, gby, R, (int)(255.0f * fin * fout), now);
+    else drawGlitterShield(gbx, gby, R, (int)(255.0f * fin * fout), now);
+    float since = ms - msContact;
+    if (heartShieldOn) {   // seit 7.01: am Kontaktpunkt pulsiert ein grosses Herz in der Blase, dazu ein Herzenausbruch (520 ms)
+      if (since >= 0 && since < 520) {
+        float pp = since / 520.0f;
+        drawHeartFx(gbx + (int)((shCx - gbx) * 0.55f), gby - 4, 30.0f * sinf(3.14159f * powf(pp, 0.7f)), HFX_PINK, HFX_DARK, true);
+        drawHeartBurst(shCx, groundY - 90, (int)(pp * 100), 8, 50, 9, 0.0f);
+      }
+    } else if (since >= 0 && since < 420) drawGoldBurst(shCx, groundY - 90, (int)(since * 100 / 420), 8, 46, 10, 0.0f);
+  }
 
   // proyectil "bola de energia" viajando de quien ataca a quien defiende
   if (battlePhase == 1) {
@@ -5133,12 +5579,24 @@ void renderBattle() {
     sx += (ex > sx ? 1 : -1) * BATTLE_SHOT_START;   // seit 6.65: Start weiter zur Sprite-Mitte hin (Richtung Gegner versetzt)
     battleBallX = sx + (ex - sx) * t;
     battleBallY = groundY - 90;
-    drawBattleShot(DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, (int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 6.65: Geschoss je Typ
+    if (!(shieldOn && (int)battleBallX - 14 <= shCx + 10)) {   // seit 6.96: der Schuss verschwindet an der Glitzer-Blase (seit 7.01 auch an der Herz-Blase)
+      if (weAttack && !battleWillMiss && battleRollHeartHit()) drawBattleShotHeart((int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 7.01: Herzangriff fliegt als grosses Herz
+      else drawBattleShot(DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, (int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 6.65: Geschoss je Typ
+    }
   }
 
   if (battlePhase == 2 && battleLastHit > 0) {   // seit 6.65: Aufprallfunke in Typfarbe am getroffenen Pokemon (erste 450 ms)
     uint32_t el = battlePhaseUntil > now ? 900 - (battlePhaseUntil - now) : 900;
-    if (el < 450) drawBattleImpact(DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, weAttack ? ox : px, groundY - 90, (int)(el * 100 / 450), battleLastHit == 2);
+    if (el < 450) drawBattleImpact((weAttack && battleFx == 4) ? 17 : DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, weAttack ? ox : px, groundY - 90, (int)(el * 100 / 450), battleLastHit == 2);   // seit 7.01: Herzangriff rosa
+    if (battleFx == 2) {   // Glitzer-Treffer (seit 6.98 groesser und dichter): 12 Sternfunken ausser, 700 ms, dazu eine zweite innere Welle (8 Funken) von 120 bis 620 ms
+      if (el < 700) drawGoldBurst(ox, groundY - 90, (int)(el * 100 / 700), 12, 86, 22, 0.0f);
+      if (el >= 120 && el < 620) drawGoldBurst(ox, groundY - 90, (int)((el - 120) * 100 / 500), 8, 44, 16, 0.7f);
+    }
+    if (battleFx == 4) {   // seit 7.01: Herzangriff: rosa Blitz (140 ms), Herzenausbruch (800 ms) und zweite innere Welle (140 bis 700 ms)
+      if (el < 140) gfx->fillCircle(ox, groundY - 90, (int)(36.0f * (1.0f - el / 140.0f)), HFX_WHITE);
+      if (el < 800) drawHeartBurst(ox, groundY - 90, (int)(el * 100 / 800), 10, 92, 12, 0.7f);
+      if (el >= 140 && el < 700) drawHeartBurst(ox, groundY - 90, (int)((el - 140) * 100 / 560), 6, 46, 9, 2.1f);
+    }
   }
   drawBattleHpBar(px - 60, groundY + 20, 120, battlePlayerHp, battlePlayerMaxHp);
   drawBattleHpBar(ox - 60, groundY + 20, 120, battleOppHp, battleOppMaxHp);
@@ -5255,7 +5713,7 @@ uint8_t clockOrigLook = 0;
 void loadLook() {
   Preferences p;
   p.begin("tamapoke", true);
-  uint8_t v = p.getUChar("look", 0);
+  uint8_t v = p.getUChar("look", 1);   // seit 7.08 Vorgabe 1 = B (vorher 0 = A); nur ein gespeicherter Wert 0 ergibt A
   p.end();
   gLook = (v == 1) ? 1 : 0;
 }
@@ -5423,9 +5881,12 @@ void renderClockPeek() {
   int h = sceneHour();
   bool night = pet.sleeping || h < 6 || h >= 20;
   gClockScene = true;
-  drawScene(pet.isEgg() ? 0 : biomeFor(pet.speciesId), millis(), night);
+  drawScene(petBiome(), millis(), night);  // seit 6.88: auch das Ei im Bioma seiner Art
   gClockScene = false;
-  if (!pet.isEgg() && !pet.blocked()) drawPet();
+  if (!pet.isEgg() && !pet.blocked()) {
+    drawPet();  // setzt (bzw. loescht) gPetBoxValid selbst
+    drawGlitter(false);  // seit 6.87: Glitzern auch im Uhrbildschirm (vor dem Text, Uhrzeit/Wochentag liegen darueber)
+  }
 
   uint32_t liveNow = rtcEpoch();
   if (!liveNow) liveNow = pet.lastSeenEpoch;
@@ -5764,6 +6225,9 @@ void drawCelebration() {
   } else if (kind == 2) {  // record de racha
     l1 = T(S_STREAK_RECORD_BANNER);
     snprintf(buf, sizeof(buf), T(S_STREAK_RECORD_FMT), (unsigned)value);
+  } else if (kind == 4) {  // seit 6.94: Rekord der Pokemon-Lebensdauer (Tage)
+    l1 = T(S_AGE_RECORD_BANNER);
+    snprintf(buf, sizeof(buf), T(S_AGE_RECORD_FMT), (unsigned)value);
   } else {  // kind == 3: nueva etapa del pokedex
     l1 = T(S_TIER_UP_BANNER);
     const char *rn = (value >= 1 && value <= 10) ? T((StrId)(S_RANK_0 + (value - 1))) : T(S_RANK_10);
@@ -5817,17 +6281,14 @@ void renderCardProfile() {
   // retrato grande animado
   if (pmd.loaded) drawPmdAct(PMD_IDLE, CX, 206, millis(), true, false, 4, false);
 
-  // racha con llama: grupo (llama + texto) centrado como unidad
+  // Serie (seit 7.00 ohne Flammen-Symbol): der Text steht allein und mittig, gleiche Zeile wie vorher (y = 226)
   char rl[30];
   snprintf(rl, sizeof(rl), T(S_STREAK_FMT), pet.streak, pet.bestStreak);
   int rlW = (int)strlen(rl) * 12;
-  int streakGroupW = 24 + rlW;  // 15px llama + 9px hueco + texto
-  int sx = CX - streakGroupW / 2, sy = 224;
-  gfx->fillTriangle(sx + 8, sy, sx + 1, sy + 18, sx + 15, sy + 18, UI_BAR_BAD);
-  gfx->fillTriangle(sx + 8, sy + 7, sx + 4, sy + 18, sx + 12, sy + 18, UI_BAR_WARN);
+  int sx = CX - rlW / 2, sy = 224;
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(sx + 24, sy + 2);
+  gfx->setCursor(sx, sy + 2);
   gfx->print(rl);
 
   // vinculo: grupo (etiqueta + barra + numero) centrado como unidad -- no
@@ -5858,9 +6319,13 @@ void renderCardProfile() {
                       : pet.lovesBerry(1) ? T(S_BERRY_BLUE)
                                           : T(S_BERRY_GREEN);
   char info[40];
-  unsigned long ageDays = pet.ageMinutes / 1440;
-  snprintf(info, sizeof(info), T(ageDays == 1 ? S_INFO_FMT_1 : S_INFO_FMT), berry, ageDays);
-  printUmlaut(info, CX - umlautLen(info) * 6, 296, 2, UI_INK);
+  // seit 6.82: Zeile 1 = Alter mit Rekord in Klammern, Zeile 2 = Lieblingsbeere.
+  // seit 6.83: y=287 / 318 -> gleichmaessige Luecken von 15 px zwischen den Zeilen (Flamme 224-242, Bindung 258-271,
+  // Alter 287-302, Beere 318-331); vorher 296 / 326 mit Luecken 15/24/14 px
+  unsigned long ageDays = pet.recordAgeMin() / 1440;   // seit 6.96: auf das eingefrorene Alter begrenzt (weglaufbereit)
+  snprintf(info, sizeof(info), T(ageDays == 1 ? S_INFO_FMT_1 : S_INFO_FMT), ageDays, (unsigned long)pet.bestAgeDaysNow());
+  printUmlaut(info, CX - umlautLen(info) * 6, 287, 2, UI_INK);
+  printUmlaut(berry, CX - umlautLen(berry) * 6, 318, 2, UI_INK);
 }
 
 #define CARD_BTN_W 124    // Training / Kampf
@@ -6016,25 +6481,47 @@ void renderCardProgress() {
 
   // estado de evolucion
   gfx->setTextColor(UI_INK);
-  gfx->setCursor(CX - strlen(T(S_EVO_LABEL)) * 6, 230);
-  gfx->print(T(S_EVO_LABEL));
+  if (!d.evolvesTo && pet.farDeclinedOnceValue() && pet.canFarewellNow()) {
+    // seit 6.82: "- ausgewachsen -" statt "ENTWICKLUNG"; "-" wird als Strich in voller Zeichenbreite (12 px) gezeichnet,
+    // weil der Zeichensatz keinen Gedankenstrich hat
+    const char *fg = T(S_FULLY_GROWN);
+    int fx = CX - (int)strlen(fg) * 6;
+    for (int i = 0; fg[i]; i++) {
+      if (fg[i] == '-') gfx->fillRect(fx + i * 12, 230 + 6, 12, 2, UI_INK);
+      else { gfx->setCursor(fx + i * 12, 230); gfx->print(fg[i]); }
+    }
+  } else {
+    gfx->setCursor(CX - strlen(T(S_EVO_LABEL)) * 6, 230);
+    gfx->print(T(S_EVO_LABEL));
+  }
   char evoBuf[28];
   const char *evo = nullptr;
   uint16_t evoCol = UI_INK;
   bool evoIsButton = false;
+  bool farewellBtn = false;  // seit 6.82: Endform, Verabschiedung abgelehnt und jetzt moeglich -> Button
   if (d.evolvesTo == 0) {
     evo = T(S_FINAL_FORM);
+    if (pet.farDeclinedOnceValue() && pet.canFarewellNow()) farewellBtn = true;
   } else {
-    int needed = d.evolveLevel + pet.careMistakes;
+    int needed = pet.evoNeededLevel();   // seit 7.01: Tabellen-Level + Pflegefehler + Verspaetung der vorigen Entwicklung (Abstand zwischen den Entwicklungen bleibt gleich)
     if (pet.level() >= needed) {
-      if (pet.lowestStat() >= 40) { evoIsButton = true; }
+      if (!pet.anyStatRed()) { evoIsButton = true; }   // seit 7.03: wie Pet::canEvolveNow(): erst ein Wert unter 25 (roter Balken) laesst es schmollen (vorher 40)
       else { evo = T(S_EVO_BLOCKED); evoCol = UI_BAR_BAD; }
     } else {
       snprintf(evoBuf, sizeof(evoBuf), T(S_EVO_IN_FMT), needed - pet.level());
       evo = evoBuf;
     }
   }
-  if (evoIsButton) {
+  if (farewellBtn) {
+    // seit 6.82: gleicher Button wie "Jetzt entwickeln!", dieselbe Stelle (die beiden koennen sich nie ueberschneiden:
+    // Verabschieden gibt es nur in der Endform)
+    const char *btnLabel = T(S_SAY_GOODBYE_BTN);
+    gfx->fillRoundRect(96, 254, 274, 40, 12, UI_BAR_OK);
+    gfx->setTextColor(UI_BG_DAY);
+    gfx->setTextSize(2);
+    gfx->setCursor(CX - (int)strlen(btnLabel) * 6, 265);
+    gfx->print(btnLabel);
+  } else if (evoIsButton) {
     // boton real y tocable, con el mismo estilo que Training/Kampf -- para
     // que se note claramente que se puede pulsar. Un poco mas abajo que el
     // resto de textos, para no pegarse a la etiqueta "EVOLUTION" de arriba
@@ -6060,6 +6547,7 @@ void renderCardProgress() {
 
 // pagina 4: ausflug/trip -- contador de pasos, base para futuros encuentros
 // eleccion de que rellena la baya magica: 2x2 botones
+// (Trefferzonen: berryPickAt() vor onTap -- seit 7.06 groesser als die Buttons)
 void renderBerryChoice() {
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(3);
@@ -6406,11 +6894,21 @@ void tripSoloTap(int16_t x, int16_t y) {
 }
 
 
+#define SOLO_MEDAL_PCT 25  // seit 6.97: Chance (%), dass beim Ausflug das Ereignis einer noch offenen Medaille eintritt
 // se llama al recuperar el Pokemon DESPUES de que el temporizador ya
 // termino: sortea uno de los 10 posibles eventos (10% cada uno) y aplica
 // sus efectos
 void resolveTripSolo() {
   int ev = random(10);  // 0-9
+  // seit 6.97: mit 25 % Wahrscheinlichkeit tritt das Ereignis einer noch offenen Medaille ein (Rendezvous = 0,
+  // Vagabund = 4, Beeren-Liebe = 5); mehrere offene Medaillen sind gleich wahrscheinlich. Eine Medaille, die auf
+  // anderem Weg schon erreicht ist, zaehlt als freigeschaltet. Ohne offene Medaille bleibt es beim normalen Wurf.
+  {
+    uint8_t openEv[3], nOpen = 0;
+    static const uint8_t MEDAL_EV[3] = { 0, 4, 5 };
+    for (uint8_t i = 0; i < 3; i++) if (pet.soloEventMedalOpen(MEDAL_EV[i])) openEv[nOpen++] = MEDAL_EV[i];
+    if (nOpen > 0 && random(100) < SOLO_MEDAL_PCT) ev = openEv[random(nOpen)];
+  }
   int16_t sp = 0;
   bool wasNew = false;
   tripSoloResultBerryLost = false;
@@ -6428,6 +6926,7 @@ void resolveTripSolo() {
       sp = 1 + random(DEX_COUNT);
       pet.joy = (pet.joy + 30 > 100) ? 100 : pet.joy + 30;
       pet.hygiene = (pet.hygiene > 30) ? pet.hygiene - 30 : 0;
+      { uint8_t w = 0, g = pet.fightBonus(w); setBonusMsg(w, g); fightMsgDeferred = true; }  // seit 6.81: +10 zufaelliger Kampfwert
       break;
     case 2:  // "ein Picknick / ein voller Magen / Zufriedenheit"
       sp = 1 + random(DEX_COUNT);
@@ -6440,6 +6939,7 @@ void resolveTripSolo() {
       sp = 1 + random(DEX_COUNT);
       pet.joy = (pet.joy > 40) ? pet.joy - 40 : 0;
       pet.hygiene = (pet.hygiene > 30) ? pet.hygiene - 30 : 0;
+      { uint8_t w = 0, g = pet.fightBonus(w); setBonusMsg(w, g); fightMsgDeferred = true; }  // seit 6.81: +10 zufaelliger Kampfwert
       break;
     case 4:  // "weit gelaufen / viel entdeckt / voll zufrieden"
       pet.fullness = (pet.fullness > 40) ? pet.fullness - 40 : 0;
@@ -6453,6 +6953,7 @@ void resolveTripSolo() {
       pet.joy = (pet.joy + 30 > 100) ? 100 : pet.joy + 30;
       pet.energy = (pet.energy + 20 > 100) ? 100 : pet.energy + 20;
       pet.weight = (pet.weight + 30 > 100) ? 100 : pet.weight + 30;
+      pet.everSoloEvent6 = true;  // seit 6.79: Medaille "Beeren-Liebe"
       break;
     case 6:  // "verlaufen / herumgeirrt / voellig erschoepft"
       pet.fullness = (pet.fullness > 10) ? pet.fullness - 10 : 0;
@@ -6474,9 +6975,9 @@ void resolveTripSolo() {
       pet.joy = 30;
       break;
   }
-  // seit 6.68: Bindung je Ereignis (Nr. 1, 2, 3, 5, 6, 8, 9: +5; Nr. 4, 7, 10: -10)
+  // Bindung je Ereignis: Nr. 1 und 6: +5; Nr. 2, 3, 5, 8, 9: +10 (seit 6.81, vorher +5); Nr. 4, 7, 10: -10
   {
-    static const int8_t SOLO_BOND[10] = { 5, 5, 5, -10, 5, 5, -10, 5, 5, -10 };
+    static const int8_t SOLO_BOND[10] = { 5, 10, 10, -10, 10, 5, -10, 10, 10, -10 };
     if (SOLO_BOND[ev] >= 0) pet.addBondFixed((uint8_t)SOLO_BOND[ev]);
     else pet.loseBond((uint8_t)(-SOLO_BOND[ev]));
   }
@@ -6578,15 +7079,21 @@ void renderTripSoloResult() {
   gfx->flush();
 }
 
+// seit 6.81: Meldung "ATK +10" nach Ausflug-Ereignis 2/4 erst jetzt (Ergebnisseite zu) fuer 6 s anzeigen
+static void showDeferredBonusMsg() {
+  if (fightMsgDeferred) { fightMsgDeferred = false; fightMsgUntil = millis() + 6000; }
+}
+
 void tripSoloResultTap() {
   if (tripSoloResultStage == 0) {
     tripPmd.unload();
     tripSoloResultStage = 1;
   } else if (tripSoloResultStage == 1) {
     if (tripSoloResultBerryLost) tripSoloResultStage = 2;
-    else tripSoloResultOpen = false;
+    else { tripSoloResultOpen = false; showDeferredBonusMsg(); }
   } else {
     tripSoloResultOpen = false;
+    showDeferredBonusMsg();
   }
 }
 
@@ -7262,14 +7769,124 @@ void galSparklesBig(int cx, int cy, int dex, uint32_t t) {
 // eleccion de hueco de favorito (1/2/3): pulsacion larga sobre la imagen en
 // el detalle del pokedex la abre; toca un hueco para reemplazarlo
 // calcula la etapa del pokedex (1-10, o "final") segun el % aufgedeckt
-void pokedexTier(int &stage, bool &isFinal, const char **name) {
-  uint16_t reg = pet.registeredCount();
+void pokedexTier(uint16_t reg, int &stage, bool &isFinal, const char **name) {   // seit 7.10: die Zahl wird uebergeben (Anzeige), Spielstand und Meldungen bleiben bei pet.pokedexTierNum()
   if (reg >= DEX_COUNT) { isFinal = true; stage = 11; *name = T(S_RANK_10); return; }
   isFinal = false;
   int pct = reg * 100 / DEX_COUNT;
   stage = (pct == 0) ? 1 : ((pct - 1) / 10) + 1;
   if (stage > 10) stage = 10;
   *name = T((StrId)(S_RANK_0 + (stage - 1)));
+}
+
+// ---- seit 7.09: finale Stufe der Favoriten-Seite (Pokedex 493/493): fuenf Facettensterne als Krone auf einem gespiegelten Bogen ----
+// Die Mitte liegt am tiefsten, aussen am hoechsten (wie die Fusslinie der drei Favoriten: 300 / 330 / 300). Alle 2,4 s dreht sich ein Stern nach dem
+// anderen einmal um die Hochachse (von der Mitte nach aussen); beim Landen blitzt sein Kern auf und an der rechten Zacke steht ein Funke. Dazu zwei
+// frei schwebende Funken. Alles ist eine reine Funktion von millis() (wie drawGlitter), die Seite wird ohnehin alle ~100 ms neu gezeichnet.
+// Die Stufen 1-10 bleiben unveraendert (flache goldene Sterne mit fillStar).
+#define FAV_CROWN_CYCLE_MS 2400   // eine Welle, danach Ruhe bis zur naechsten
+#define FAV_CROWN_FLIP_MS 1000    // Dauer der Umdrehung eines Sterns
+#define FAV_CROWN_LAND_MS 600     // Dauer des Aufblitzens nach der Landung
+#define FAV_CROWN_STEP_MS 220     // Verzoegerung je Stern von der Mitte nach aussen
+#define FAV_CROWN_SEED 37u        // Startwert der schwebenden Funken
+static const int8_t favCrownDx[5] = { -84, -44, 0, 44, 84 };       // Mittelpunkt x relativ zu CX
+static const uint8_t favCrownY[5] = { 152, 165, 172, 165, 152 };   // Mittelpunkt y: Mitte am tiefsten (gespiegelter Bogen)
+static const uint8_t favCrownRo[5] = { 11, 14, 19, 14, 11 };       // Radius der Zacken
+static const uint8_t favCrownRi[5] = { 5, 6, 8, 6, 5 };            // Radius der Einkerbungen
+
+void glitterSparkle(int x, int y, int L);   // weiter unten im Sketch definiert
+
+// Breite w eines Sterns zur Zeit tc im Zyklus: +1 Vorderseite, 0 Kante, -1 Rueckseite. *land = ms seit der Landung (negativ: noch nicht gelandet).
+static float favCrownFlip(int tc, int delayMs, int *land) {
+  *land = tc - delayMs - FAV_CROWN_FLIP_MS;
+  float s = (float)(tc - delayMs) / (float)FAV_CROWN_FLIP_MS;
+  if (s <= 0.0f || s >= 1.0f) return 1.0f;
+  return cosf(2.0f * (float)PI * (s * s * (3.0f - 2.0f * s)));   // sanftes An- und Auslaufen der Drehung
+}
+
+// a + (b - a) * i / 255, abgerundet (wie Pythons // in der Vorschau)
+static int favMix8(int a, int b, int i) {
+  int d = (b - a) * i;
+  return a + (d >= 0 ? d / 255 : -((-d + 254) / 255));
+}
+
+// zehn Facettenfarben (565) fuer die Breite w: Vorderseite hell, Rueckseite dunkler, Kante am dunkelsten; Facette ungerade = hell, gerade = dunkel
+static void favCrownFacets(float w, uint16_t col[10]) {
+  static const uint8_t EDGE[3] = { 160, 108, 0 };
+  static const uint8_t FL[3] = { 255, 220, 60 }, FD[3] = { 236, 170, 0 };   // Vorderseite hell / dunkel
+  static const uint8_t BL[3] = { 226, 172, 20 }, BD[3] = { 200, 140, 0 };   // Rueckseite hell / dunkel
+  int a = (int)(powf(fabsf(w), 0.6f) * 255.0f);
+  const uint8_t *hl = (w >= 0.0f) ? FL : BL;
+  const uint8_t *hd = (w >= 0.0f) ? FD : BD;
+  uint16_t light = C565(favMix8(EDGE[0], hl[0], a), favMix8(EDGE[1], hl[1], a), favMix8(EDGE[2], hl[2], a));
+  uint16_t dark = C565(favMix8(EDGE[0], hd[0], a), favMix8(EDGE[1], hd[1], a), favMix8(EDGE[2], hd[2], a));
+  for (int j = 0; j < 10; j++) col[j] = (j & 1) ? light : dark;
+}
+
+// Facettenfarbe c (565, auf 8 Bit erweitert) um i/255 nach Weissgelb (255, 252, 214) mischen: der Kern beim Aufblitzen
+static uint16_t favCrownGlow(uint16_t c, int i) {
+  int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+  int r = (r5 << 3) | (r5 >> 2), g = (g6 << 2) | (g6 >> 4), b = (b5 << 3) | (b5 >> 2);
+  return C565(favMix8(r, 255, i), favMix8(g, 252, i), favMix8(b, 214, i));
+}
+
+// Faecher aus 10 Dreiecken wie fillStar(), aber mit eigener Farbe je Facette und in x um xs gestaucht (Drehung um die Hochachse; xs < 0 = Rueckseite)
+static void favCrownStar(int cx, int cy, int ro, int ri, float xs, const uint16_t col[10]) {
+  int px[10], py[10];
+  for (int i = 0; i < 10; i++) {
+    float ang = -(float)PI / 2 + i * (float)PI / 5;
+    float r = (i % 2 == 0) ? ro : ri;
+    px[i] = (int)(cx + cosf(ang) * r * xs);
+    py[i] = (int)(cy + sinf(ang) * r);
+  }
+  for (int i = 0; i < 10; i++) {
+    int j = (i + 1) % 10;
+    gfx->fillTriangle(cx, cy, px[i], py[i], px[j], py[j], col[i]);
+  }
+}
+
+// zwei frei schwebende Funken im Band um die Sterne (2,4 s bzw. 1,6 s je Zyklus, nach jedem Zyklus an neuer Stelle); sichtbar in den ersten 62 % des Zyklus
+static void favCrownFloaters(uint32_t t) {
+  for (int i = 0; i < 2; i++) {
+    uint32_t P = (i % 2 == 0) ? 2400u : 1600u;
+    uint32_t tt = t + galHash32(FAV_CROWN_SEED * 31u + (uint32_t)i) % P / 100u * 100u;   // eigener Versatz je Funke, auf 100 ms gerundet
+    uint32_t ph = tt % P;
+    if (ph * 100u > 62u * P) continue;
+    float u = (float)ph / (float)P;
+    int L = (int)(6.0f * sinf((float)PI * u / 0.62f) + 0.5f);
+    uint32_t h = galHash32(FAV_CROWN_SEED * 977u + (uint32_t)i * 131u + (tt / P) * 7919u);
+    glitterSparkle(CX - 118 + (int)(h % 237u), 134 + (int)((h >> 10) % 40u), L);
+  }
+}
+
+// die ganze Krone zur Zeit t (ms)
+static void favCrownDraw(uint32_t t) {
+  int tc = (int)(t % (uint32_t)FAV_CROWN_CYCLE_MS);
+  int spX[5], spY[5], spL[5];   // Funke an der rechten Zacke eines gerade gelandeten Sterns (spL 0 = keiner)
+  for (int i = 0; i < 5; i++) {
+    int x = CX + favCrownDx[i], y = favCrownY[i], ro = favCrownRo[i], ri = favCrownRi[i];
+    int land;
+    float w = favCrownFlip(tc, (i < 2 ? 2 - i : i - 2) * FAV_CROWN_STEP_MS, &land);
+    float e = 0.0f;   // Aufblitzen 0..1
+    spX[i] = spY[i] = spL[i] = 0;
+    if (land >= 0 && land < FAV_CROWN_LAND_MS) {
+      e = sinf((float)PI * (float)land / (float)FAV_CROWN_LAND_MS);
+      spL[i] = (int)(11.0f * e * sqrtf(ro / 14.0f) + 0.5f);
+      float a2 = -(float)PI / 2 + 2 * (float)PI / 5;   // Zacke Nr. 2 (rechts oben) des unverkuerzten Sterns
+      spX[i] = (int)(x + cosf(a2) * ro);
+      spY[i] = (int)(y + sinf(a2) * ro);
+    }
+    uint16_t col[10];
+    favCrownFacets(w, col);
+    float xs = (fabsf(w) >= 0.15f) ? w : (w >= 0.0f ? 0.15f : -0.15f);   // nie ganz unsichtbar: auch von der Kante bleiben ~4 px
+    favCrownStar(x, y, ro, ri, xs, col);
+    if (e > 0.02f && w > 0.3f) {   // weissgelber Kern, der Rand bleibt golden
+      uint16_t gc[10];
+      for (int j = 0; j < 10; j++) gc[j] = favCrownGlow(col[j], (int)(e * 255.0f));
+      favCrownStar(x, y, ro * 58 / 100, ri * 58 / 100, xs, gc);
+    }
+  }
+  for (int i = 0; i < 5; i++) if (spL[i] > 0) glitterSparkle(spX[i], spY[i], spL[i]);
+  favCrownFloaters(t);
 }
 
 bool pokedexHintShown = false;
@@ -7283,8 +7900,9 @@ void renderPokedexOverview() {
   gfx->setCursor(CX - (int)strlen(T(S_POKEDEX_HDR)) * 9, 40);
   gfx->print(T(S_POKEDEX_HDR));
 
+  uint16_t shown = pokedexShownCount(millis());   // seit 7.10: im Anzeigetest (Befehl KRONE) DEX_COUNT, sonst der echte Stand; einmal je Bild gelesen
   int stage; bool isFinal; const char *rankName;
-  pokedexTier(stage, isFinal, &rankName);
+  pokedexTier(shown, stage, isFinal, &rankName);
   gfx->setTextSize(2);
   if (isFinal) {
     gfx->setCursor(CX - (int)strlen(T(S_STAGE_FINAL)) * 6, 82);
@@ -7306,12 +7924,16 @@ void renderPokedexOverview() {
   if (starCount > 5) starCount = 5;
   int starGap = 28;
   int starX0 = CX - starGap * (starCount - 1) / 2;
-  for (int i = 0; i < starCount; i++) {
-    fillStar(starX0 + i * starGap, 145, 11, 5, C565(0xFF, 0xC8, 0x00));
+  if (isFinal) {
+    favCrownDraw(millis());   // seit 7.09: finale Stufe (493/493) = fuenf Facettensterne als Krone auf gespiegeltem Bogen, mit Drehwelle und Funken
+  } else {
+    for (int i = 0; i < starCount; i++) {
+      fillStar(starX0 + i * starGap, 145, 11, 5, C565(0xFF, 0xC8, 0x00));
+    }
   }
 
   char countBuf[16];
-  snprintf(countBuf, sizeof(countBuf), "%u/%u", pet.registeredCount(), (unsigned)DEX_COUNT);
+  snprintf(countBuf, sizeof(countBuf), "%u/%u", (unsigned)shown, (unsigned)DEX_COUNT);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(3);
   gfx->setCursor(CX - (int)strlen(countBuf) * 9, 400);
@@ -7363,7 +7985,9 @@ void renderFavConfirm() {
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
   gfx->setTextColor(UI_BAR_OK);
   gfx->setTextSize(2);
-  printUmlaut(T(S_FAV_CONFIRMED), CX - umlautLen(T(S_FAV_CONFIRMED)) * 6, 220, 2, UI_BAR_OK);
+  // seit 6.84: zwei Zeilen in Schriftgroesse 4 (vorher eine Zeile in Groesse 2): "Favorit" / "bestaetigt"
+  printUmlaut(T(S_FAV_CONFIRMED), CX - umlautLen(T(S_FAV_CONFIRMED)) * 12, 197, 4, UI_BAR_OK);
+  printUmlaut(T(S_FAV_CONFIRMED2), CX - umlautLen(T(S_FAV_CONFIRMED2)) * 12, 241, 4, UI_BAR_OK);
   gfx->flush();
 }
 
@@ -7488,13 +8112,23 @@ void renderGallery() {
       uint16_t winPct = bt ? (uint16_t)((uint32_t)bw * 100 / bt) : 0;
       char l2[28], l3[28], l4[28];
       snprintf(l2, sizeof(l2), "%s %u", T(S_INFO_MEETINGS), pet.dexEncounters[galleryDetail]);
-      snprintf(l3, sizeof(l3), "%s %u%%", T(S_INFO_WINRATE), winPct);
+      if (bt) snprintf(l3, sizeof(l3), "%s %u%%", T(S_INFO_WINRATE), winPct);
+      else snprintf(l3, sizeof(l3), "%s -", T(S_INFO_WINRATE));  // seit 6.79: noch nie gekaempft -> Gedankenstrich (unten gezeichnet)
       snprintf(l4, sizeof(l4), "%s %u", T(S_INFO_RAISED), pet.dexRaised[galleryDetail]);
       gfx->setTextColor(UI_INK);
       gfx->setCursor(CX - (int)strlen(l2) * 9, ty + 54);
       gfx->print(l2);
       gfx->setCursor(CX - (int)strlen(l3) * 9, ty + 108);
-      gfx->print(l3);
+      if (bt) gfx->print(l3);
+      else {
+        // ohne Kampf: Text ohne das letzte Zeichen, dahinter ein breiter Strich (Gedankenstrich)
+        char l3t[28];
+        snprintf(l3t, sizeof(l3t), "%s", l3);
+        l3t[strlen(l3t) - 1] = 0;
+        gfx->print(l3t);
+        int dx0 = CX - (int)strlen(l3) * 9 + ((int)strlen(l3) - 1) * 18;
+        gfx->fillRect(dx0, ty + 108 + 9, 18, 3, UI_INK);  // Strich in Hoehe des Textminus, volle Zeichenbreite
+      }
       gfx->setCursor(CX - (int)strlen(l4) * 9, ty + 162);
       gfx->print(l4);
     }
@@ -8194,12 +8828,339 @@ void drawPmdActM(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool
       uint8_t idx = row[c];
       if (idx == 0xFF) continue;
       int cc = flip ? (a.w - 1 - c) : c;
-      gfx->fillRect(x0 + cc * s, y0 + r * s, s, s, sil ? INK_K : m.pal[idx]);
+      uint16_t pc = m.pal[idx];
+      if (gPmdTintAmt && !sil) pc = lerp565(pc, gPmdTintCol, gPmdTintAmt, 255);   // seit 7.01
+      gfx->fillRect(x0 + cc * s, y0 + r * s, s, s, sil ? INK_K : pc);
     }
   }
 }
 void drawPmdAct(uint8_t actId, int cx, int groundY, uint32_t t, bool loop, bool sil, uint8_t maxS, bool flip) {
   drawPmdActM(pmd, actId, cx, groundY, t, loop, sil, maxS, flip);
+}
+
+
+// ---- seit 6.84: Glitzern nach dem Putzen (Hauptbildschirm) ----
+// Putzen mit Hygiene >= 90 vorher: das Pokemon glitzert, bis ein Haeufchen erscheint oder die Hygiene auf 98 sinkt
+// (pet.glittering()). Gleiche Funken wie im Pokedex (Gold mit weissem Kern, eigener Takt je Funke), fuer den grossen
+// Sprite groesser (bis 17 px) und mit sechs Funken. Die Mitte folgt dem sichtbaren Sprite (laeuft das Pokemon, wandern die
+// Funken mit; auch im Stehen und im Schlaf). Nur im Hauptspielschirm: gezeichnet wird in render(), nicht in drawPet().
+int gPetBoxX = 233, gPetBoxY = 250;
+bool gPetBoxValid = false;
+
+// Mitte des sichtbaren Teils des gerade gezeichneten Sprites (gleiche Skalierung wie drawPmdActM)
+void pmdBoxCenter(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, uint8_t maxS, int &bx, int &by) {
+  const PmdAct &a = m.acts[actId];
+  if (!a.frames) return;
+  uint8_t sBase = m.acts[PMD_IDLE].h ? 170 / m.acts[PMD_IDLE].h : 5;
+  if (sBase < 2) sBase = 2;
+  if (sBase > maxS) sBase = maxS;
+  uint8_t s = sBase;
+  while (s > 2 && a.h * s > 250) s--;
+  uint8_t fi = pmdFrameAt(a, t, loop);
+  const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
+  int r0 = a.h, r1 = -1, c0 = a.w, c1 = -1;
+  for (int r = 0; r < a.h; r++)
+    for (int c = 0; c < a.w; c++)
+      if (fr[r * a.w + c] != 0xFF) {
+        if (r < r0) r0 = r;
+        if (r > r1) r1 = r;
+        if (c < c0) c0 = c;
+        if (c > c1) c1 = c;
+      }
+  if (r1 < 0) return;
+  int x0 = cx - a.w * s / 2, y0 = groundY - (a.base ? a.base : a.h) * s;
+  bx = x0 + (c0 + c1 + 1) * s / 2;
+  by = y0 + (r0 + r1 + 1) * s / 2;
+}
+
+void glitterSparkle(int x, int y, int L) {
+  if (L <= 0) return;
+  if (L < 8) {
+    gfx->fillRect(x - L, y, 2 * L + 1, 1, GAL_FX_GOLD);
+    gfx->fillRect(x, y - L, 1, 2 * L + 1, GAL_FX_GOLD);
+    if (L >= 2) {
+      gfx->fillRect(x - 1, y - 1, 3, 3, GAL_FX_GOLD);
+      gfx->fillRect(x - L / 2, y, L, 1, 0xFFFF);
+      gfx->fillRect(x, y - L / 2, 1, L, 0xFFFF);
+    }
+    if (L >= 4) gfx->fillRect(x - 1, y - 1, 3, 3, 0xFFFF);
+  } else {
+    gfx->fillRect(x - L, y, 2 * L + 2, 2, GAL_FX_GOLD);
+    gfx->fillRect(x, y - L, 2, 2 * L + 2, GAL_FX_GOLD);
+    gfx->fillRect(x - 2, y - 2, 6, 6, GAL_FX_GOLD);
+    gfx->fillRect(x - L / 2, y, L, 2, 0xFFFF);
+    gfx->fillRect(x, y - L / 2, 2, L, 0xFFFF);
+    gfx->fillRect(x - 1, y - 1, 4, 4, 0xFFFF);
+  }
+}
+
+// clipBar=true (Hauptspielschirm): Funken, die in die untere Leiste (ab y=312) ragen wuerden,
+// werden gar nicht gezeichnet (kein Hochschieben -> keine Haeufung ueber der Leiste).
+// clipBar=false (Uhrbildschirm): keine Leiste, keine Begrenzung.
+void drawGlitter(bool clipBar) {
+  if (!gPetBoxValid || !pet.glittering() || !pmd.loaded || pet.evolving() || pet.isEgg()) return;
+  static const uint16_t PER[6] = { 2000, 1500, 1000, 1500, 1800, 1300 };
+  uint32_t t = millis();
+  int dex = pet.speciesId;
+  for (int i = 0; i < 6; i++) {
+    uint32_t P = PER[i];
+    uint32_t tt = t + galHash32(dex * 31 + i) % P;
+    uint32_t k = tt / P;
+    float u = (float)(tt % P) / P;
+    if (u > 0.62f) continue;                          // Pause zwischen zwei Aufblitzen
+    int L = (int)(17.0f * sinf(3.14159f * u / 0.62f) + 0.5f);
+    uint32_t h = galHash32(dex * 977 + i * 131 + k * 7919);
+    float ang = (h & 1023) * (6.2832f / 1024.0f);
+    int rad = 58 + (h >> 10) % 52;                    // 58..109 px von der Spritemitte
+    int x = gPetBoxX + (int)(cosf(ang) * rad);
+    int y = gPetBoxY + (int)(sinf(ang) * rad);
+    if (clipBar && y + L + 1 >= 312) continue;        // seit 6.87: ueberspringen statt nach oben schieben (dicke Funken reichen bis y+L+1)
+    glitterSparkle(x, y, L);
+  }
+}
+
+// ---- seit 6.96: Glitzer-Bonus im Kampf (Optik) ----
+// Mitte und halbe Ausdehnung des sichtbaren Teils des Sprites (wie pmdBoxCenter, zusaetzlich Breite/Hoehe)
+void pmdBoxInfo(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, uint8_t maxS, int &bx, int &by, int &hw, int &hh) {
+  const PmdAct &a = m.acts[actId];
+  if (!a.frames) return;
+  uint8_t sBase = m.acts[PMD_IDLE].h ? 170 / m.acts[PMD_IDLE].h : 5;
+  if (sBase < 2) sBase = 2;
+  if (sBase > maxS) sBase = maxS;
+  uint8_t s = sBase;
+  while (s > 2 && a.h * s > 250) s--;
+  uint8_t fi = pmdFrameAt(a, t, loop);
+  const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
+  int r0 = a.h, r1 = -1, c0 = a.w, c1 = -1;
+  for (int r = 0; r < a.h; r++)
+    for (int c = 0; c < a.w; c++)
+      if (fr[r * a.w + c] != 0xFF) {
+        if (r < r0) r0 = r;
+        if (r > r1) r1 = r;
+        if (c < c0) c0 = c;
+        if (c > c1) c1 = c;
+      }
+  if (r1 < 0) return;
+  int x0 = cx - a.w * s / 2, y0 = groundY - (a.base ? a.base : a.h) * s;
+  bx = x0 + (c0 + c1 + 1) * s / 2;
+  by = y0 + (r0 + r1 + 1) * s / 2;
+  hw = (c1 - c0 + 1) * s / 2;
+  hh = (r1 - r0 + 1) * s / 2;
+}
+
+// Funken um das eigene Pokemon im Kampf: dieselben sechs Funken wie auf dem Hauptbildschirm (drawGlitter), Mitte = Sprite.
+// Funken, die in die KP-Leiste (ab yLimit) ragen wuerden, werden nicht gezeichnet.
+void drawBattleGlitter(int bx, int by, int yLimit) {
+  static const uint16_t PER[6] = { 2000, 1500, 1000, 1500, 1800, 1300 };
+  uint32_t t = millis();
+  int dex = pet.speciesId;
+  for (int i = 0; i < 6; i++) {
+    uint32_t P = PER[i];
+    uint32_t tt = t + galHash32(dex * 31 + i) % P;
+    uint32_t k = tt / P;
+    float u = (float)(tt % P) / P;
+    if (u > 0.62f) continue;
+    int L = (int)(17.0f * sinf(3.14159f * u / 0.62f) + 0.5f);
+    uint32_t h = galHash32(dex * 977 + i * 131 + k * 7919);
+    float ang = (h & 1023) * (6.2832f / 1024.0f);
+    int rad = 58 + (h >> 10) % 52;
+    int x = bx + (int)(cosf(ang) * rad);
+    int y = by + (int)(sinf(ang) * rad);
+    if (y + L + 1 >= yLimit) continue;
+    glitterSparkle(x, y, L);
+  }
+}
+
+// Goldener Sternfunken-Ausbruch (Glitzer-Treffer und Aufprall am Glitzer-Schild): p = 0..100
+void drawGoldBurst(int cx, int cy, int p100, int n, int rmax, int Lmax, float aOff) {
+  float p = p100 / 100.0f;
+  if (p > 1.0f) p = 1.0f;
+  for (int k = 0; k < n; k++) {
+    float a = k * 6.2832f / n + 0.4f + aOff;
+    int r = (int)(rmax * (0.25f + 0.75f * p) * (0.8f + 0.2f * ((k * 37) % 5) / 4.0f));
+    int L = (int)(Lmax * sinf(3.14159f * p) + 0.5f);
+    if (k & 1) L = (L > 3) ? L - 3 : 0;
+    glitterSparkle(cx + (int)(cosf(a) * r), cy + (int)(sinf(a) * r), L);
+  }
+}
+
+// Glitzer-Schild: goldene Blase um das Pokemon. alpha 0..255 (Ein-/Ausblenden: dickerer/duennerer Rand, weniger Schimmerpunkte,
+// denn der Canvas kennt keine Transparenz). Mitte (bx,by), Radius R.
+void drawGlitterShield(int bx, int by, int R, int alpha, uint32_t now) {
+  if (alpha <= 0) return;
+  int r2 = R + (int)(sinf(now / 70.0f) * 0.04f * R);
+  const uint16_t GOLD = GAL_FX_GOLD, PALE = C565(0xff, 0xe2, 0x78), CREAM = C565(0xff, 0xf4, 0xcc);
+  int dens = alpha > 170 ? 9 : (alpha > 85 ? 14 : 22);    // Schimmer: lichte goldene Punkte in der Blase
+  uint32_t ph = now / 120;
+  for (int y = by - r2 + 4; y <= by + r2 - 4; y++) {
+    int dy = y - by;
+    int hw = (int)sqrtf((float)(r2 * r2 - dy * dy)) - 4;
+    if (hw <= 0) continue;
+    for (int x = bx - hw; x <= bx + hw; x++)
+      if (galHash32((uint32_t)(x * 977 + y * 131) + ph * 7919U) % dens == 0) gfx->fillRect(x, y, 1, 1, ((x + y) & 1) ? PALE : CREAM);
+  }
+  int wd = alpha > 170 ? 3 : (alpha > 85 ? 2 : 1);
+  for (int w = 0; w < wd; w++) gfx->drawCircle(bx, by, r2 - w, GOLD);
+  if (alpha > 120) {
+    gfx->drawCircle(bx, by, r2 - 4, CREAM);
+    for (int deg = 200; deg <= 260; deg += 3) {      // Glanzbogen oben links
+      float a = deg * 0.0174533f;
+      gfx->fillCircle(bx + (int)(cosf(a) * (r2 - 9)), by + (int)(sinf(a) * (r2 - 9)), 2, 0xFFFF);
+    }
+    for (int k = 0; k < 4; k++) {                    // wandernde Funken auf dem Rand
+      float a = now / 500.0f + k * 1.5708f;
+      gfx->fillRect(bx + (int)(cosf(a) * r2) - 1, by + (int)(sinf(a) * r2) - 1, 3, 3, 0xFFFF);
+    }
+  }
+}
+
+// ---- seit 7.01: Herz-Effekte (Kampf-Bonus bei voller Bindung; Herz-Animation beim Antippen auf dem Hauptbildschirm) ----
+// Umriss eines Herzens aus zwei Kreisen und einer Spitze; (x,y) = Mitte, s = halbe Breite in px
+void heartFxShape(int x, int y, float s, uint16_t c) {
+  int r = (int)(s * 0.52f + 0.5f), ox = (int)(s * 0.5f + 0.5f), cy = y - (int)(s * 0.30f + 0.5f);
+  int tx = (int)(s * 0.98f + 0.5f), ty = y - (int)(s * 0.05f + 0.5f);
+  gfx->fillCircle(x - ox, cy, r, c);
+  gfx->fillCircle(x + ox, cy, r, c);
+  gfx->fillTriangle(x - tx, ty, x + tx, ty, x, y + (int)(s + 0.5f), c);
+}
+
+// Herz mit Fuellung col; edge = Randfarbe (0 = ohne Rand, Rand erst ab s >= 4); hl = weisser Glanzpunkt (erst ab s >= 6). s <= 0,8: nichts
+void drawHeartFx(int x, int y, float s, uint16_t col, uint16_t edge, bool hl) {
+  if (s <= 0.8f) return;
+  if (edge && s >= 4.0f) heartFxShape(x, y, s + 1.6f, edge);
+  heartFxShape(x, y, s, col);
+  if (hl && s >= 6.0f) {
+    int rr = (int)(s * 0.17f + 0.5f);
+    gfx->fillCircle(x - (int)(s * 0.45f + 0.5f), y - (int)(s * 0.49f + 0.5f), rr < 1 ? 1 : rr, HFX_WHITE);
+  }
+}
+
+// Herzen-Ausbruch (wie drawGoldBurst, nur mit Herzen): p = 0..100; n Herzen auf einem wachsenden Kreis (rmax), die Groesse waechst bis Smax
+// (halbe Breite) und schrumpft wieder; jedes zweite Herz ist kleiner
+void drawHeartBurst(int cx, int cy, int p100, int n, int rmax, int Smax, float aOff) {
+  float p = p100 / 100.0f;
+  if (p > 1.0f) p = 1.0f;
+  if (p < 0.0f) p = 0.0f;
+  for (int k = 0; k < n; k++) {
+    float a = k * 6.2832f / n + 0.4f + aOff;
+    int r = (int)(rmax * (0.25f + 0.75f * p) * (0.8f + 0.2f * ((k * 37) % 5) / 4.0f));
+    float S = Smax * sinf(3.14159f * p);
+    if (k & 1) S = (S > 2.5f) ? S - 2.5f : 0.0f;
+    drawHeartFx(cx + (int)(cosf(a) * r), cy + (int)(sinf(a) * r), S, HFX_PINK, HFX_DARK, true);
+  }
+}
+
+// Herzschild: rosa Blase um das Pokemon, Schwesterfunktion von drawGlitterShield (gleiche Technik: der Canvas kennt keine Transparenz, also
+// lichte rosa Punkte statt Fuellung, beim Ein-/Ausblenden duennerer Rand). Statt der Funken wandern vier Herzchen auf dem Rand.
+// alpha 0..255, Mitte (bx,by), Radius R
+void drawHeartShield(int bx, int by, int R, int alpha, uint32_t now) {
+  if (alpha <= 0) return;
+  int r2 = R + (int)(sinf(now / 70.0f) * 0.04f * R);
+  const uint16_t EDGE = C565(236, 66, 120), SOFT = C565(255, 140, 185), PALE = C565(255, 196, 218), CREAM = C565(255, 236, 244);
+  int dens = alpha > 170 ? 9 : (alpha > 85 ? 14 : 22);    // Schimmer: lichte rosa Punkte in der Blase
+  uint32_t ph = now / 120;
+  for (int y = by - r2 + 4; y <= by + r2 - 4; y++) {
+    int dy = y - by;
+    int hw = (int)sqrtf((float)(r2 * r2 - dy * dy)) - 4;
+    if (hw <= 0) continue;
+    for (int x = bx - hw; x <= bx + hw; x++)
+      if (galHash32((uint32_t)(x * 977 + y * 131) + ph * 7919U) % dens == 0) gfx->fillRect(x, y, 1, 1, ((x + y) & 1) ? SOFT : PALE);
+  }
+  int wd = alpha > 170 ? 3 : (alpha > 85 ? 2 : 1);
+  for (int w = 0; w < wd; w++) gfx->drawCircle(bx, by, r2 - w, EDGE);
+  if (alpha > 120) {
+    gfx->drawCircle(bx, by, r2 - 4, CREAM);
+    for (int deg = 200; deg <= 260; deg += 3) {      // Glanzbogen oben links
+      float a = deg * 0.0174533f;
+      gfx->fillCircle(bx + (int)(cosf(a) * (r2 - 9)), by + (int)(sinf(a) * (r2 - 9)), 2, 0xFFFF);
+    }
+    for (int k = 0; k < 4; k++) {                    // wandernde Herzchen auf dem Rand
+      float a = now / 500.0f + k * 1.5708f;
+      drawHeartFx(bx + (int)(cosf(a) * r2), by + (int)(sinf(a) * r2), 5.0f, HFX_WHITE, HFX_PINK, false);
+    }
+  }
+}
+
+// Geschoss des Herzangriffs: grosses pulsierendes Herz, Schweif aus kleinen Herzen, drei kreisende Funken. dir = +1 fliegt nach rechts, -1 nach links
+void drawBattleShotHeart(int cx, int cy, int dir, uint32_t now) {
+  float pul = 1.0f + 0.10f * sinf(now / 60.0f);
+  for (int k = 3; k >= 1; k--)
+    drawHeartFx(cx - dir * k * 19, cy + (int)(3.0f * sinf(now / 80.0f + k)), (float)(7 - k), HFX_LIGHT, 0, false);
+  drawHeartFx(cx, cy, 17.0f * pul, HFX_PINK, HFX_DARK, true);
+  for (int k = 0; k < 3; k++) {
+    float a = now / 110.0f + k * 2.0944f;
+    glitterSparkle(cx + (int)(cosf(a) * 25), cy + (int)(sinf(a) * 25), 4);
+  }
+}
+
+// ---- seit 7.01: Herz-Animation beim Antippen des Pokemon bei voller Bindung (Hauptbildschirm, Optik A und B gleich) ----
+// Sieben Herzen steigen von der Mitte des Pokemon auf, faechern leicht aus, wiegen sich seitlich, poppen zu Beginn auf und schrumpfen am Ende weg
+// (der Canvas kennt keine Transparenz). Die Startmitte wird beim Antippen festgehalten (laeuft das Pokemon weiter, bleiben die Herzen nicht kleben).
+// Nach oben enden sie unter dem Statustext (y 118). Kein Ton: den macht wie bisher nur das Streicheln selbst.
+// seit 7.06 zufaellig: Bei jedem Antippen werden Startpunkte, Reihenfolge, Groesse, Steighoehe, Schwingung und die beiden hellen Herzen neu gewuerfelt
+// (vorher feste Tabellen: die Herzen stiegen immer an denselben Stellen auf). Form, Farben, Dauer und Bewegungsablauf sind unveraendert.
+#define BOND_HEART_MS 1200    // Gesamtdauer der Animation
+#define BOND_HEART_LIFE 950   // Lebensdauer eines einzelnen Herzens (das letzte startet nach 230 ms)
+uint32_t bondHeartStart = 0;  // millis() beim letzten Antippen mit voller Bindung; 0 = keine Animation
+int16_t bondHeartX = CX, bondHeartY = PET_CY;
+struct BondHeartP {            // Werte eines Herzens, bei jedem Start neu gewuerfelt
+  int8_t  x;       // Start x gegenueber der Mitte (|x| 24..69; der Streifen |x| < 24 bleibt fuer das uebliche Herz der Optik B frei)
+  uint8_t dly;     // Startverzoegerung in ms (0..230)
+  uint8_t size;    // halbe Breite in px (8..13)
+  uint8_t rise;    // Steighoehe in px (88..130)
+  int8_t  sway;    // seitliche Schwingweite (+-6..9)
+  uint8_t ph;      // Startphase der Schwingung in 1/10 rad (0..62)
+};
+BondHeartP bondHeartP[7];
+uint8_t bondHeartLight = 0;    // Bit k = Herz k in hellem Rosa (genau zwei Herzen)
+
+void startBondHearts() {
+  bondHeartStart = millis();
+  if (gPetBoxValid) { bondHeartX = gPetBoxX; bondHeartY = gPetBoxY; }   // Mitte des sichtbaren Sprites (wie das Glitzern)
+  else { bondHeartX = CX; bondHeartY = PET_CY; }
+  uint8_t slot[7] = { 0, 38, 77, 115, 153, 192, 230 };                  // Startzeiten, zufaellig auf die Herzen verteilt (Mischen nach Fisher-Yates)
+  for (int i = 6; i > 0; i--) { int j = random(i + 1); uint8_t t = slot[i]; slot[i] = slot[j]; slot[j] = t; }
+  int nL = 3 + random(2);                                               // 3 oder 4 Herzen links, der Rest rechts
+  int k = 0;
+  for (int side = 0; side < 2; side++) {
+    int n = side ? 7 - nL : nL;
+    for (int i = 0; i < n; i++, k++) {                                  // jede Seite in n gleich breite Streifen (|x| 24..69), je ein Herz irgendwo im Streifen
+      int lo = 24 + 46 * i / n, hi = 24 + 46 * (i + 1) / n;
+      int ax = lo + random(hi - lo);
+      BondHeartP &h = bondHeartP[k];
+      h.x = (int8_t)(side ? ax : -ax);
+      h.dly = slot[k];
+      h.size = (uint8_t)(8 + random(6));
+      h.rise = (uint8_t)(88 + random(43));
+      h.sway = (int8_t)((6 + random(4)) * (random(2) ? 1 : -1));
+      h.ph = (uint8_t)random(63);
+    }
+  }
+  int a = random(7), b = random(6); if (b >= a) b++;
+  bondHeartLight = (uint8_t)((1 << a) | (1 << b));                      // zwei zufaellige helle Herzen
+}
+
+void drawBondHearts() {
+  if (!bondHeartStart) return;
+  uint32_t age = millis() - bondHeartStart;
+  if (age >= BOND_HEART_MS) { bondHeartStart = 0; return; }
+  for (int k = 0; k < 7; k++) {
+    const BondHeartP &h = bondHeartP[k];
+    int32_t t = (int32_t)age - h.dly;
+    if (t < 0 || t >= BOND_HEART_LIFE) continue;
+    float u = t / (float)BOND_HEART_LIFE;
+    float grow = (u < 0.18f) ? u / 0.18f : 1.0f;            // aufpoppen
+    float fade = (u > 0.72f) ? (1.0f - u) / 0.28f : 1.0f;   // am Ende wegschrumpfen
+    int y0 = bondHeartY - 8;
+    int rise = h.rise;
+    if (y0 - rise < 118 + h.size) rise = y0 - 118 - h.size; // nicht in den Statustext steigen
+    if (rise < 24) rise = 24;
+    float e = 1.0f - (1.0f - u) * (1.0f - u);               // schnell los, sanft auslaufen
+    int x = bondHeartX + h.x + (int)(h.sway * sinf(u * 4.5f + h.ph * 0.1f));
+    int y = y0 - (int)(rise * e);
+    bool light = (bondHeartLight >> k) & 1;                  // genau zwei Herzen in hellem Rosa
+    drawHeartFx(x, y, h.size * grow * fade, light ? HFX_LIGHT : HFX_PINK, light ? HFX_PINK : HFX_DARK, true);
+  }
 }
 
 // elige el siguiente capricho del bicho cuando esta contento
@@ -8234,6 +9195,7 @@ void behNext() {
 
 void drawPetPMD() {
   uint32_t now = millis();
+  gPetBoxValid = false;  // seit 6.84: wird unten gesetzt, wenn der normale Sprite gezeichnet wurde (Evolution: nein)
 
   if (pet.evolving()) {
     drawEvolveFX(now);
@@ -8272,6 +9234,10 @@ void drawPetPMD() {
   }
 
   drawPmdAct(act, (int)beh.x, PET_GROUND, now - beh.t0, loop || act == PMD_IDLE, false, 5, false);
+  gPetBoxX = (int)beh.x;
+  gPetBoxY = PET_GROUND - 52;  // Rueckfall, falls pmdBoxCenter nichts findet
+  pmdBoxCenter(pmd, act, (int)beh.x, PET_GROUND, now - beh.t0, loop || act == PMD_IDLE, 5, gPetBoxX, gPetBoxY);
+  gPetBoxValid = true;
 
   if (pet.showHeart()) {
     if (LOOK_B) {
@@ -8418,6 +9384,7 @@ const char *eggMsg() {
 
 const char *statusMsg() {
   if (millis() < sleepMsgUntil) return T(sleepMsgId);
+  if (millis() < fightMsgUntil && fightMsgBuf[0]) return fightMsgBuf;
   if (pet.evolving()) return T(S_EVOLVING);
   if (bathUntil) return "Splish splash!";  // onomatopeya universal
   if (pet.napping()) {

@@ -40,6 +40,7 @@ enum StrId : uint8_t {
   S_MEDAL_BANNER, S_GREAT, S_STREAK_DAYS_FMT,
   S_MILESTONE_BANNER, S_STEP_MILESTONE_FMT, S_STREAK_RECORD_BANNER, S_STREAK_RECORD_FMT,
   S_TIER_UP_BANNER,
+  S_AGE_RECORD_BANNER, S_AGE_RECORD_FMT,   // seit 6.94: Pokemon-Alter-Rekord
   // ficha: perfil
   S_STREAK_FMT, S_VIN, S_BERRY_UNK, S_BERRY_RED, S_BERRY_BLUE, S_BERRY_GREEN,
   S_INFO_FMT, S_INFO_FMT_1, S_RENAME_HINT,
@@ -98,6 +99,9 @@ enum StrId : uint8_t {
   S_TRIP_LOST_BERRY_TO,  // "-1 Zauberbeere!" / "-1 Magic Berry!" (verschenkt beim Treffen)
   S_VISIT_FIGHTING,  // "Streiterei..." / "Confrontation..."
   S_CLOCK_DELETE_L1, S_CLOCK_DELETE_L2, S_DELETE_CONFIRM1, S_DELETE_CONFIRM2, S_DELETE_CONFIRM3, S_DELETE_DONE1, S_DELETE_DONE2,
+  S_FULLY_GROWN,   // seit 6.82: Fortschrittsseite in der Endform nach abgelehnter Verabschiedung ("-" = Strich in voller Zeichenbreite)
+  S_SAY_GOODBYE_BTN, // seit 6.82: Button "Verabschieden" / "Say goodbye"
+  S_FAV_CONFIRMED2,  // seit 6.84: zweite Zeile der Favorit-Meldung (erste Zeile = S_FAV_CONFIRMED)
   STR_COUNT
 };
 

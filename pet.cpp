@@ -55,9 +55,56 @@ uint32_t Pet::minutesForLevel(uint16_t targetLv) {
   return need;
 }
 
+// seit 6.81: Hunger-/Freude-Rhythmen (Minuten zwischen zwei -1), gemeinsam fuer Live-Takt und Offline-Nachrechnung
+// seit 6.82: Alters-Rekord. Nur fuer geschluepfte Pokemon (Eier und Startwahl zaehlen nicht: ihr Zaehler laeuft
+// anders und wird beim Schluepfen auf 0 gesetzt).
+// seit 6.94: neuer Rekord ab AGE_RECORD_MIN_DAYS Tagen -> Banner (kind 4); ein schon wartendes Banner wird nur aktualisiert.
+// newEgg() ruft ohne Banner auf (das Pokemon ist dann schon weg).
+void Pet::updateAgeRecord(bool announce) {
+  if (isEgg() || starterPick) return;
+  uint32_t d = recordAgeMin() / 1440;
+  if (d > 65535) d = 65535;
+  if (d > bestAgeDays) {
+    bestAgeDays = (uint16_t)d;
+    if (announce && d >= AGE_RECORD_MIN_DAYS) pushAchievement(4, d);
+  }
+}
+uint16_t Pet::bestAgeDaysNow() const {
+  uint16_t b = bestAgeDays;
+  if (!isEgg() && !starterPick) {
+    uint32_t d = recordAgeMin() / 1440;
+    if (d > 65535) d = 65535;
+    if (d > b) b = (uint16_t)d;
+  }
+  return b;
+}
+
+uint8_t Pet::sleepHungerMin() const {
+  if (weight >= OVERWEIGHT_FROM) return 10;      // traege / dick
+  if (weight <= WEIGHT_THIN_MAX) return 20;      // flink
+  return 15;                                     // normal
+}
+uint8_t Pet::awakeHungerMin() const {
+  return (weight >= OVERWEIGHT_FROM) ? 8 : 12;   // traege/dick : flink/normal
+}
+uint8_t Pet::sleepJoyMin() const {
+  int m = 25 - (int)careMistakes;
+  return (uint8_t)(m < 1 ? 1 : m);
+}
+
+void Pet::resetCooldowns() {
+  berryCooldownUntilEpoch = 0;
+  bathCooldownUntilEpoch = 0;
+  caressCooldownUntilEpoch = 0;
+  napCooldownUntilEpoch = 0;
+  weightCapCooldown = 0;
+}
+
 void Pet::newEgg() {
+  updateAgeRecord(false);  // seit 6.82: Alters-Rekord des beendeten Pokemon festhalten, bevor das Alter auf 0 geht (seit 6.94 ohne Banner)
   ceremony = CER_NONE;
   neglectTicks = 0;
+  runReadyAgeMin = 0;   // seit 6.95
   weight = 0;
   speciesId = -1;
   prevSpeciesId = -1;
@@ -74,8 +121,16 @@ void Pet::newEgg() {
   hygiene = 100;
   poops = 0;
   ageMinutes = 0;
-  farDeclinedAge = 0;  // Zusammenbleiben-Sperre gehoert zum alten Individuum
+  farDeclinedOnce = false;  // Zusammenbleiben-Entscheidung gehoert zum alten Individuum (seit 6.82)
+  glitterOn = false;        // seit 6.84: Glitzern gehoert zum alten Individuum
+  glitterFights = 0;        // seit 6.99
+  // seit 6.80: alle kurzen Sperren gehoeren zum alten Individuum und werden zurueckgesetzt
+  // (Beere 5, Baden 30, Streicheln 15, Nickerchen 60 Min., Gewicht-100-Zaehler). Vorher
+  // blieben sie ueber Ei und Schluepfen erhalten: ein frisch geschluepftes Pokemon konnte
+  // noch "tropft noch..." / "verdaut noch..." melden.
+  resetCooldowns();
   careMistakes = 0;
+  evoLate = 0;              // seit 7.01: die Verspaetung gehoert zum alten Individuum
   mistakeCooldown = 0;
   sleeping = false;
   save();
@@ -180,6 +235,47 @@ void Pet::guardClockJump(uint32_t deltaMinAbs, uint32_t oldEpoch) {
   save();
 }
 
+// seit 7.01: ein Pflegefehler mit allen Folgen -- vorher dreimal identisch im Code (Minuten-Takt, Offline-Nachrechnen, Nachtrag beim Aufwachen).
+// Folgen: +1 Pflegefehler (je einer verschiebt die Entwicklung um 1 Level), Abklingzeit 60 Min., Bindung -10, ab dem 3. Pflegefehler
+// wachsende Weglauf-Chance (seit 7.13: 2 % beim 3., +3 % je weiterem, Deckel 40 % -- Werte in pet.h: RUN_FROM_MISTAKE, RUN_CHANCE_START/STEP/CAP;
+// bis 7.12: 10 % beim 6., +10 % je weiterem, Deckel 50 %)
+void Pet::applyCareMiss(uint32_t epoch) {
+  if (careMistakes < 255) careMistakes++;
+  mistakeCooldown = 60;
+  levelAtLastMistake = level();
+  lastMistakeEpoch = epoch;
+  if (bond > 10) bond -= 10; else if (bond > 1) bond = 1;
+  if (careMistakes >= RUN_FROM_MISTAKE) {
+    int runChance = RUN_CHANCE_START + (careMistakes - RUN_FROM_MISTAKE) * RUN_CHANCE_STEP;
+    if (runChance > RUN_CHANCE_CAP) runChance = RUN_CHANCE_CAP;
+    if ((int)random(100) < runChance) neglectTicks = RUNAWAY_TICKS;
+  }
+}
+
+// seit 7.01: Haeufchen liegt, wenn das Pokemon ECHT einschlaeft (freiwillig 20-22 Uhr, automatisch ab 22 Uhr, live und beim Nachrechnen):
+// garantiert +1 Pflegefehler, genau einer pro Einschlafen, auch wenn gerade ein Pflegefehler abklingt (Abklingzeit startet danach neu).
+// Das Nickerchen zaehlt nicht (es setzt sleeping nie). Kein Abzug bei manueller Uhr-Einstellung (perfectDayManualClock). Der laufende
+// Tag gilt damit nicht mehr als "Toller Tag" (wie bei jedem Pflegefehler)
+void Pet::sleepStartMiss(uint32_t epoch) {
+  if (isEgg() || starterPick || ceremony != CER_NONE || perfectDayManualClock) return;
+  if (poops == 0) return;
+  perfectDayClean = false;
+  applyCareMiss(epoch);
+}
+
+// seit 7.01: sofortige Pruefung (jeder Frame, aus update()). Bis 7.00 zaehlte ein Pflegefehler nur im Minuten-Takt: ein Ereignis, das einen Wert
+// auf <= 10 drueckte (Ausflug-Ereignis, Streit, Kampf, Spiel ...), liess bis zu 60 s Zeit, ihn mit Futter/Baden/Spielen wieder anzuheben.
+// Jetzt zaehlt der Pflegefehler sofort (mit derselben Abklingzeit wie der Minuten-Takt, also nie zwei in einer Stunde). Nur wach: im Schlaf
+// wirkt weiter der Nachtrag beim Aufwachen, waehrend des Nickerchens (10 s) wird das Nickerchen als Abhilfe abgewartet
+void Pet::checkCareMissNow() {
+  if (isEgg() || starterPick || ceremony != CER_NONE || sleeping || napUntil) return;
+  // seit 7.04: schon ein Wert unter 25 (roter Balken) entwertet "Toller Tag" sofort, wie in checkPerfectDayCycle() (bis 7.03: erst ab <= 10).
+  // Der Pflegefehler selbst bleibt bei <= 10
+  if (anyStatRed()) perfectDayClean = false;
+  if (lowestStat() > 10) return;
+  if (mistakeCooldown == 0) applyCareMiss(lastSeenEpoch);
+}
+
 // corrige wach/durmiendo segun la hora actual, para cuando el salto exacto de
 // las 22h/8h no se llego a cruzar en un tick (reloj ajustado a mano, o el
 // aparato no estaba encendido justo en ese minuto). A diferencia de tick(),
@@ -192,7 +288,7 @@ void Pet::reconcileSleepState() {
   if (h >= 8 && h < 18) {         // ventana de nap: nunca deberia estar dormido
     if (sleeping) { sleeping = false; lightsOut = false; }
   } else if (h >= 22 || h < 6) {  // ventana de sueno forzado
-    if (!sleeping) sleeping = true;
+    if (!sleeping) { sleeping = true; sleepStartMiss(lastSeenEpoch); }   // seit 7.01
   }
   // centralizado aqui (no en cada llamador): cualquier cambio de sleeping
   // que pase POR ESTA FUNCION dispara la deteccion de despertar. Asi no
@@ -222,12 +318,13 @@ void Pet::syncClock(uint32_t nowEpoch) {
   if (mins > 14UL * 24 * 60) mins = 14UL * 24 * 60;  // tope: 2 semanas
 
   for (uint32_t i = 0; i < mins; i++) {
+    markRunReady();  // seit 6.95: Alter des Pokemon festhalten, bevor es weglaufbereit weiter altert (vor ageMinutes++)
     ageMinutes++;
     if (isEgg()) continue;  // ya no eclosiona sola: hace falta tocarla (eggTap)
     // napUntil nunca esta activo aqui: el nap (10s) no persiste, se pierde
     // sin mas si el aparato se apaga a mitad (igual que gameOpen/sackOpen)
     uint8_t h = hourAt(seen + (uint32_t)(i + 1) * 60);  // hora de este minuto simulado
-    if ((h >= 22 || h < 6) && !sleeping) sleeping = true;
+    if ((h >= 22 || h < 6) && !sleeping) { sleeping = true; sleepStartMiss(seen + (uint32_t)(i + 1) * 60); }   // seit 7.01: Haeufchen beim Einschlafen = Pflegefehler
     if (h >= 22 || h < 6) {
       // ninguno de los dos modos de ausflug sobrevive al sueno forzado: se
       // abandonan con la misma penalizacion que "niemanden getroffen"
@@ -254,20 +351,23 @@ void Pet::syncClock(uint32_t nowEpoch) {
         }
       }
       if (weight > 0 && ageMinutes % 30 == 0) weight--;
-      if (ageMinutes % 15 == 0) fullness = clamp100((int)fullness - 1);   // seit 6.68: alle 15 Min. (vorher 10)
-      if (ageMinutes % 20 == 0) hygiene = clamp100((int)hygiene - 1 - POOP_HYG_SLEEP * poops);  // seit 6.76: 1 je Haeufchen (vorher 10)
-      if (ageMinutes % 20 == 0) joy = clamp100((int)joy - 1);              // seit 6.68: alle 20 Min. (vorher 15)
+      if (ageMinutes % sleepHungerMin() == 0) fullness = clamp100((int)fullness - 1);   // seit 6.81: 20/15/10 Min. je nach Gewicht
+      if (ageMinutes % HYG_PERIOD_MIN == 0) { hygiene = clamp100((int)hygiene - POOP_HYG_SLEEP * poops); updateGlitter(); }  // seit 6.84: -2 je Haeufchen alle 30 Min., ohne Grundabzug
+      if (ageMinutes % sleepJoyMin() == 0) joy = clamp100((int)joy - 1);                // seit 6.81: alle (25 - Pflegefehler) Min.
+      checkPerfectDayCycle(seen + (uint32_t)(i + 1) * 60);   // seit 7.05: auch im Schlaf jede Minute (Albtraum, roter Balken, Aufwachen erkennen)
       continue;
     }
-    if (ageMinutes % 5 == 0) {   // seit 6.68 wie in tick()
-      if (tripActive && stepsForHunger) fullness = clamp100((int)fullness - 2);
-      else if (ageMinutes % 10 == 0) fullness = clamp100((int)fullness - 1);
-      stepsForHunger = false;
+    {   // seit 6.81 wie in tick(): normal -1 alle 12 Min. (Gewicht <= 66) bzw. 8 Min. (ab 67)
+      bool tripStepHit = false;
+      if (ageMinutes % 5 == 0) {
+        if (tripActive && stepsForHunger) { fullness = clamp100((int)fullness - 2); tripStepHit = true; }
+        stepsForHunger = false;
+      }
+      if (!tripStepHit && ageMinutes % awakeHungerMin() == 0) fullness = clamp100((int)fullness - 1);
     }
     {
       int eLoss = 0;
-      if (weight >= OVERWEIGHT_FROM) { if (ageMinutes % 5 == 0) eLoss += 2; }
-      else if (ageMinutes % 15 == 0) eLoss += 1;
+      if (ageMinutes % 10 == 0) eLoss += (weight >= OVERWEIGHT_FROM) ? 2 : 1;   // seit 6.93: -1 bzw. (ab Gewicht 67) -2 alle 10 Min. (vorher -1/15 Min., -2/5 Min.)
       if (h >= 20 && h < 22 && ageMinutes % 5 == 0) eLoss += 2;
       if (eLoss) energy = clamp100((int)energy - eLoss);
     }
@@ -276,9 +376,10 @@ void Pet::syncClock(uint32_t nowEpoch) {
       stepsForEnergy = false;
     }
     maybePoop(seen + (uint32_t)(i + 1) * 60);
-    if (ageMinutes % 20 == 0) {
+    if (ageMinutes % HYG_PERIOD_MIN == 0) {   // seit 6.84: alle 30 Min. (vorher 20)
       int poopPenalty = tripActive ? POOP_HYG_TRIP : POOP_HYG_AWAKE;  // seit 6.75: 3 / 5 (vorher 5 / 10)
       hygiene = clamp100((int)hygiene - 1 - poopPenalty * poops);
+      updateGlitter();  // seit 6.84
     }
     if (weight > 0 && ageMinutes % 30 == 0) weight--;
     if (tripActive && weight > 0 && ageMinutes % 3 == 0) {
@@ -311,21 +412,7 @@ void Pet::syncClock(uint32_t nowEpoch) {
 
     // mismo descuido que en vivo: ahora SI puede pasar en tu ausencia
     if (mistakeCooldown > 0) mistakeCooldown--;
-    if (lowestStat() <= 10 && mistakeCooldown == 0) {
-      careMistakes++;
-      mistakeCooldown = 60;
-      levelAtLastMistake = level();
-      lastMistakeEpoch = seen + (uint32_t)(i + 1) * 60;
-      if (bond > 10) bond -= 10; else if (bond > 1) bond = 1;
-      // a partir del 6o descuido total, cada descuido nuevo tiene una
-      // chance creciente de disparar la escapada (10% en el 6o, +10% por
-      // cada uno mas, tope en 50% desde el 10o)
-      if (careMistakes >= 6) {
-        int runChance = (careMistakes - 5) * 10;
-        if (runChance > 50) runChance = 50;
-        if ((int)random(100) < runChance) neglectTicks = RUNAWAY_TICKS;
-      }
-    }
+    if (lowestStat() <= 10 && mistakeCooldown == 0) applyCareMiss(seen + (uint32_t)(i + 1) * 60);   // seit 7.01: gemeinsame Funktion (Folgen siehe applyCareMiss)
     // peso al tope (100): penalizacion de vinculo, mismo enfriamiento que un descuido
     if (weightCapCooldown > 0) weightCapCooldown--;
     if (weight >= 100 && weightCapCooldown == 0) {
@@ -337,6 +424,7 @@ void Pet::syncClock(uint32_t nowEpoch) {
     int zeroCount = (fullness == 0) + (joy == 0) + (energy == 0) + (hygiene == 0);
     if (zeroCount >= 3) neglectTicks = RUNAWAY_TICKS;
   }
+  markRunReady();  // seit 6.95: Letzte Minute der Schleife
   checkMedals();
   // la hora real (lastSeenEpoch) puede haber avanzado mas de lo simulado (tope
   // de 2 semanas): asegura que el estado final encaje con la hora de verdad
@@ -368,6 +456,7 @@ void Pet::update(uint32_t nowMs) {
     lastTick += PET_TICK_MS;
     tick();
   }
+  checkCareMissNow();   // seit 7.01: Pflegefehler sofort, nicht erst im naechsten Minuten-Takt (siehe checkCareMissNow)
 }
 
 // 3 cacas al dia como maximo, cada una en una de tres franjas de 4h dentro de
@@ -394,6 +483,8 @@ void Pet::maybePoop(uint32_t epoch) {
   if (poops < 3 && random(remaining) == 0) {
     poops++;
     poopSlotsDone |= (1 << slot);
+    hygiene = clamp100((int)hygiene - POOP_HYG_NEW);   // seit 7.01: ein neues Haeufchen kostet sofort 10 Hygiene
+    updateGlitter();                                   // ... und beendet ein Glitzern (mit Haeufchen ist glittering() ohnehin falsch)
   }
 }
 
@@ -404,6 +495,7 @@ void Pet::tick() {
                             // los 3 min con la especie sorteada y se perderia la
                             // eleccion del jugador
   uint8_t lvBefore = level();
+  markRunReady();  // seit 6.95: Alter beim Weglaufbereit-Werden festhalten (vor ageMinutes++)
   ageMinutes++;
   advanceWeekday();
 
@@ -424,7 +516,7 @@ void Pet::tick() {
   // lo deshaga enseguida. Rango en vez de hora exacta: si el bicho nace (u
   // otro evento arranca el tick) ya pasadas las 22h, por ejemplo a las 23h,
   // el disparador no se pierde por no coincidir con la hora exacta
-  if ((h >= 22 || h < 6) && !sleeping) sleeping = true;
+  if ((h >= 22 || h < 6) && !sleeping) { sleeping = true; sleepStartMiss(lastSeenEpoch); }   // seit 7.01: Haeufchen beim Einschlafen = Pflegefehler
   if (h >= 22 || h < 6) {
     // ninguno de los dos modos de ausflug sobrevive al sueno forzado: se
     // abandonan con la misma penalizacion que "niemanden getroffen"
@@ -456,9 +548,10 @@ void Pet::tick() {
       }
     }
     if (weight > 0 && ageMinutes % 30 == 0) weight--;
-    if (ageMinutes % 15 == 0) fullness = clamp100((int)fullness - 1);   // seit 6.68: alle 15 Min. (vorher 10)
-    if (ageMinutes % 20 == 0) hygiene = clamp100((int)hygiene - 1 - POOP_HYG_SLEEP * poops);  // seit 6.76: 1 je Haeufchen (vorher 10)
-    if (ageMinutes % 20 == 0) joy = clamp100((int)joy - 1);              // seit 6.68: alle 20 Min. (vorher 15)
+    if (ageMinutes % sleepHungerMin() == 0) fullness = clamp100((int)fullness - 1);   // seit 6.81: 20/15/10 Min. je nach Gewicht
+    if (ageMinutes % HYG_PERIOD_MIN == 0) { hygiene = clamp100((int)hygiene - POOP_HYG_SLEEP * poops); updateGlitter(); }  // seit 6.84: -2 je Haeufchen alle 30 Min., ohne Grundabzug
+    if (ageMinutes % sleepJoyMin() == 0) joy = clamp100((int)joy - 1);                // seit 6.81: alle (25 - Pflegefehler) Min.
+    checkPerfectDayCycle(lastSeenEpoch);  // seit 7.05: auch im Schlaf jede Minute (Albtraum, roter Balken, Aufwachen erkennen)
     checkMedals();  // aun puede cruzar un nivel por edad mientras duerme
     if (++ticksSinceSave >= 5) pendingSave = true;
     return;
@@ -469,17 +562,21 @@ void Pet::tick() {
   // hambre: -1/5min normal; en ausflug -2/5min si hubo pasos en esa ventana
   // (mismo ritmo base que fuera de ausflug, asi que una sola comprobacion basta)
   // seit 6.68: normal -1 alle 10 Min.; im Schrittzaehler-Ausflug mit Schritten im Fenster weiter -2 alle 5 Min.
-  if (ageMinutes % 5 == 0) {
-    if (tripActive && stepsForHunger) fullness = clamp100((int)fullness - 2);
-    else if (ageMinutes % 10 == 0) fullness = clamp100((int)fullness - 1);
-    stepsForHunger = false;
+  // seit 6.81: normal -1 alle 12 Min. (Gewicht <= 66) bzw. alle 8 Min. (ab 67); im Schrittzaehler-Ausflug mit
+  // Schritten im 5-Min.-Fenster weiter -2 (dann ohne zusaetzliches normales -1 in derselben Minute)
+  {
+    bool tripStepHit = false;
+    if (ageMinutes % 5 == 0) {
+      if (tripActive && stepsForHunger) { fullness = clamp100((int)fullness - 2); tripStepHit = true; }
+      stepsForHunger = false;
+    }
+    if (!tripStepHit && ageMinutes % awakeHungerMin() == 0) fullness = clamp100((int)fullness - 1);
   }
-  // energia: seit 6.68 -1/15min; ab Gewicht 67 stattdessen -2/5min; zwischen 20 und 22 Uhr zusaetzlich -2/5min.
+  // energia: seit 6.93 -1/10min; ab Gewicht 67 -2/10min (vorher -1/15min bzw. -2/5min); zwischen 20 und 22 Uhr zusaetzlich -2/5min.
   // En ausflug se suma un extra de -2/7min si hubo pasos en esa ventana
   {
     int eLoss = 0;
-    if (weight >= OVERWEIGHT_FROM) { if (ageMinutes % 5 == 0) eLoss += 2; }
-    else if (ageMinutes % 15 == 0) eLoss += 1;
+    if (ageMinutes % 10 == 0) eLoss += (weight >= OVERWEIGHT_FROM) ? 2 : 1;   // seit 6.93: -1 bzw. (ab Gewicht 67) -2 alle 10 Min. (vorher -1/15 Min., -2/5 Min.)
     if (h >= 20 && h < 22 && ageMinutes % 5 == 0) eLoss += 2;
     if (eLoss) energy = clamp100((int)energy - eLoss);
   }
@@ -488,9 +585,10 @@ void Pet::tick() {
     stepsForEnergy = false;
   }
   maybePoop(lastSeenEpoch);
-  if (ageMinutes % 20 == 0) {
+  if (ageMinutes % HYG_PERIOD_MIN == 0) {   // seit 6.84: alle 30 Min. (vorher 20)
     int poopPenalty = tripActive ? POOP_HYG_TRIP : POOP_HYG_AWAKE;  // seit 6.75: 3 / 5 (vorher 5 / 10); im Ausflug milder
     hygiene = clamp100((int)hygiene - 1 - poopPenalty * poops);
+    updateGlitter();  // seit 6.84
   }
   // peso: ritmo normal de fondo (-1/30min) siempre activo; en ausflug se
   // suma un extra de -2/3min si hubo pasos en esa ventana
@@ -526,24 +624,17 @@ void Pet::tick() {
     if (ageMinutes % 8 == 0) joy = clamp100((int)joy - (otherLow ? 4 : 1));
   }
 
+  // seit 7.05: Zyklus-Pruefung (Aufwachen!) VOR dem Pflegefehler-Block, genau wie beim Nachrechnen in syncClock(): Beim Aufwachen traegt
+  // checkPerfectDayCycle() EINEN Pflegefehler nach (bei einem Wert <= 10) und setzt die Abklingzeit; die normale Pruefung darunter zaehlt in
+  // derselben Minute dann keinen zweiten mehr. Vorher stand der Aufruf hinter dem Block: live gab es in der Aufwach-Minute zwei Pflegefehler
+  // (normale Pruefung + Nachtrag), beim Nachrechnen nur einen -- und seit das Aufwachen auch bei von selbst eingeschlafenen Pokemon erkannt wird,
+  // haette das jede solche Nacht getroffen
+  checkPerfectDayCycle(lastSeenEpoch);  // en vivo, lastSeenEpoch YA es el momento correcto
+
   // Descuido: dejar una estadistica por los suelos cuenta como error de
   // cuidado (con enfriamiento para no contar el mismo descuido cada minuto)
   if (mistakeCooldown > 0) mistakeCooldown--;
-  if (lowestStat() <= 10 && mistakeCooldown == 0) {
-    careMistakes++;
-    mistakeCooldown = 60;
-    levelAtLastMistake = level();
-    lastMistakeEpoch = lastSeenEpoch;
-    if (bond > 10) bond -= 10; else if (bond > 1) bond = 1;
-    // a partir del 6o descuido total, cada descuido nuevo tiene una chance
-    // creciente de disparar la escapada (10% en el 6o, +10% por cada uno
-    // mas, tope en 50% desde el 10o)
-    if (careMistakes >= 6) {
-      int runChance = (careMistakes - 5) * 10;
-      if (runChance > 50) runChance = 50;
-      if ((int)random(100) < runChance) neglectTicks = RUNAWAY_TICKS;
-    }
-  }
+  if (lowestStat() <= 10 && mistakeCooldown == 0) applyCareMiss(lastSeenEpoch);   // seit 7.01: gemeinsame Funktion (Folgen siehe applyCareMiss)
   // peso al tope (100): penalizacion de vinculo, mismo enfriamiento que un descuido
   if (weightCapCooldown > 0) weightCapCooldown--;
   if (weight >= 100 && weightCapCooldown == 0) {
@@ -551,7 +642,6 @@ void Pet::tick() {
     if (bond > 20) bond -= 20; else bond = 0;
   }
 
-  checkPerfectDayCycle(lastSeenEpoch);  // en vivo, lastSeenEpoch YA es el momento correcto
   checkFinalForm12h(lastSeenEpoch);
   checkMedals();  // la evolucion la dispara el usuario (canEvolveNow + tap), no el tick
 
@@ -654,13 +744,26 @@ int16_t Pet::pickEggSpecies() {
     return CLASSIC_DEX[random(NUM_CLASSIC_DEX)];
   }
 
-  // 15% (seit 6.67; vorher 10%) de posibilidades de que sea uno de los 3 favoritos (al azar entre
+  // FAV_EGG_PERCENT (20% seit 6.91; 25% seit 6.79; 15% seit 6.67; vorher 10%) de posibilidades de que sea uno de los 3 favoritos (al azar entre
   // ellos); si el favorito es una evolucion, se resuelve a su forma base
   // para que sea la que efectivamente eclosiona
-  if (random(100) < 15) {
-    int16_t fav = favorites[random(3)];
-    if (fav >= 1 && fav <= DEX_COUNT) return baseFormOf(fav);
+  // seit 7.00: Absicherung gegen Pechstraehnen -- nach FAV_PITY_MISSES (6) Eiern in Folge ohne Favorit ist das naechste Ei sicher ein
+  // Favorit (dann wird unter den gueltigen der drei Favoriten gewaehlt). Der Zaehler laeuft ueber alle Eier (nicht je Pokemon), wird
+  // nur durch einen Favoriten aus dem Wurf/der Garantie zurueckgesetzt (ein zufaellig gleiches Ei zaehlt nicht) und gespeichert.
+  // Das allererste Ei (klassischer Starter, oben) zaehlt nicht. Ohne gueltigen Favoriten gibt es keine Garantie.
+  bool guaranteed = (favMiss >= FAV_PITY_MISSES);
+  if (guaranteed || random(100) < FAV_EGG_PERCENT) {
+    int16_t fav = 0;
+    if (guaranteed) {
+      int16_t valid[3]; int nv = 0;
+      for (int i = 0; i < 3; i++) if (favorites[i] >= 1 && favorites[i] <= DEX_COUNT) valid[nv++] = favorites[i];
+      if (nv > 0) fav = valid[random(nv)];
+    } else {
+      fav = favorites[random(3)];
+    }
+    if (fav >= 1 && fav <= DEX_COUNT) { favMiss = 0; return baseFormOf(fav); }
   }
+  if (favMiss < 255) favMiss++;   // dieses Ei ist kein Favorit
 
   uint8_t tier = R_COMUN;
   if (lastEnd != CER_RUNAWAY) {
@@ -759,10 +862,21 @@ void Pet::advanceWeekday() {
 // checkMedals() laeuft im Offline-Bucle nur EIN einziges Mal am Ende)
 void Pet::checkPerfectDayCycle(uint32_t epoch) {
   if (!epoch || isEgg()) return;
-  // ein Wert <=10 markiert den LAUFENDEN Zyklus als "nicht mehr sauber" --
+  // seit 7.05: ein laufender Zyklus ist hoechstens ~26 h alt (Aufwachen bis Aufwachen). Ist er aelter als 30 h oder beginnt er in der Zukunft
+  // (Uhr zurueckgestellt), ist er kein sauberer Tageszyklus: verwerfen. Das trifft vor allem Altbestand aus der Zeit, als ein von selbst
+  // eingeschlafenes Pokemon sein Aufwachen nicht meldete (der Zyklusbeginn blieb dann tagelang stehen): sein erstes erkanntes Aufwachen soll
+  // keine Medaille fuer einen Zeitraum vergeben, der nie auf Albtraeume geprueft wurde. Das naechste echte Aufwachen startet einen neuen Zyklus
+  if (perfectDayCycleStart && (epoch < perfectDayCycleStart || epoch - perfectDayCycleStart > PERFECT_DAY_MAX_CYCLE_S)) perfectDayCycleStart = 0;
+  // ein Wert unter 25 (roter Balken) markiert den LAUFENDEN Zyklus als "nicht mehr sauber" --
   // das faerbt sofort das Durchstreichen ein, egal ob Tag oder Nacht,
-  // unabhaengig vom (nur tagsueber zaehlenden) formalen Pflegefehler
-  if (lowestStat() <= 10) perfectDayClean = false;
+  // unabhaengig vom (nur tagsueber zaehlenden) formalen Pflegefehler.
+  // seit 7.04: Grenze 25 (anyStatRed), bis 7.03 war es <= 10. Seit 7.05 laeuft diese Pruefung auch nachts in jeder Minute (live: tick(),
+  // offline: syncClock()), nicht mehr nur beim Aufwachen
+  if (anyStatRed()) perfectDayClean = false;
+  // seit 7.05: Albtraeume = das Pokemon schlaeft und das Licht ist an (genau die Bedingung der Meldung "Albtraeume..." im Sketch, z. B. wenn es um 22 Uhr
+  // von selbst eingeschlafen ist): der Tag war nicht perfekt, der Zyklus ist sofort entwertet, auch wenn das Licht danach ausgemacht wird.
+  // Das freiwillige Zubettgehen ("Ja, Licht aus!") setzt lightsOut vor dem Aufruf und bleibt unberuehrt
+  if (sleeping && !lightsOut) perfectDayClean = false;
 
   bool wasSleeping = perfectDayWasSleeping;
   perfectDayWasSleeping = sleeping;
@@ -787,10 +901,11 @@ void Pet::checkPerfectDayCycle(uint32_t epoch) {
     }
     perfectDayCycleStart = epoch;  // neuer Zyklus startet ab jetzt
     perfectDayClean = true;
-    // steht GENAU beim Aufwachen schon ein Wert <=10 (nachts passiert),
-    // startet der neue Zyklus gleich als "nicht sauber"
+    // steht GENAU beim Aufwachen schon ein Wert unter 25 (nachts passiert),
+    // startet der neue Zyklus gleich als "nicht sauber" (seit 7.04: Grenze 25, bis 7.03: <= 10)
+    if (anyStatRed()) perfectDayClean = false;
+    // der Nachtrag des Pflegefehlers bleibt bei <= 10 (seit 7.04 vom Tag-Zyklus getrennt)
     if (lowestStat() <= 10) {
-      perfectDayClean = false;
       // Nachtrag: nachts laeuft der FORMALE Pflegefehler nicht (siehe
       // "el sueno es descanso" weiter oben in tick()), deshalb wird hier
       // direkt beim Aufwachen genau EIN Pflegefehler nachgetragen, falls
@@ -798,16 +913,7 @@ void Pet::checkPerfectDayCycle(uint32_t epoch) {
       // wie tagsueber (Bindung, Weglaufen-Eskalation). mistakeCooldown
       // danach gesetzt, damit nicht sofort noch ein zweiter Fehler durch
       // die normale Tages-Pruefung dazukommt
-      careMistakes++;
-      mistakeCooldown = 60;
-      levelAtLastMistake = level();
-      lastMistakeEpoch = epoch;
-      if (bond > 10) bond -= 10; else if (bond > 1) bond = 1;
-      if (careMistakes >= 6) {
-        int runChance = (careMistakes - 5) * 10;
-        if (runChance > 50) runChance = 50;
-        if ((int)random(100) < runChance) neglectTicks = RUNAWAY_TICKS;
-      }
+      applyCareMiss(epoch);   // seit 7.01: gemeinsame Funktion (setzt auch die Abklingzeit)
     }
   }
 }
@@ -850,21 +956,22 @@ void Pet::checkMedals() {
   // representan ahora es otra cosa: "Walker" y "Rendezvous". Todas estas
   // condiciones (salvo Final Form) se acumulan de por vida, desde el
   // ultimo huevo -- ya NO se reinician al evolucionar
-  if ((bigTripDone && stepsSinceHatch >= 10000) || everSoloEvent5) medals |= MED_LV10;  // "Vagabund"
-  if (everGot2BerriesOneTrip || everSoloEvent1) medals |= MED_LV25;                   // "Rendezvous"
+  if (condVagabund()) medals |= MED_LV10;   // "Vagabund"
+  if (condRendezvous()) medals |= MED_LV25;  // "Rendezvous"
   if (winStreak >= 10) medals |= MED_LV50;  // "Champion": 10 victorias seguidas sin derrota
-  if (berryLovedCount >= BERRY_LOVE_MEDAL) medals |= MED_BERRY;  // "Beeren-Liebe" (seit 6.74: 20 statt 30)
+  if (condBeerenLiebe()) medals |= MED_BERRY;  // "Beeren-Liebe" (seit 6.90: 10; 6.74: 20; vorher 30)
   if (bond >= 100) medals |= MED_BOND;
   // "Endform" (MED_FINAL) ya no se concede aqui: la maneja checkFinalForm12h()
   // de forma autonoma, con el requisito de 24h rodantes
   // Top Form / In Shape: 50 puntos de por vida en cada uno de los tres
   // entrenamientos (ataque/defensa/velocidad) y 24h SEGUIDAS con el peso
   // en la franja "delgado o normal" (<=66) -- las cuatro a la vez
-  bool weightGreen24h = weightGreenSinceEpoch && lastSeenEpoch && lastSeenEpoch >= weightGreenSinceEpoch &&
-                        (lastSeenEpoch - weightGreenSinceEpoch >= 24UL * 3600);
-  bool allThree50 = lifeTrAtk >= 50 && lifeTrDef >= 50 && lifeTrSpe >= 50;
-  bool sum150 = ((int)lifeTrAtk + lifeTrDef + lifeTrSpe) >= 150;
-  if ((allThree50 || sum150) && weightGreen24h) medals |= MED_FIT;
+  // seit 6.81: je mindestens 40 (oder zusammen mindestens 120) und das Gewicht JETZT bei hoechstens 66; die
+  // 24 Stunden am Stueck entfallen (weightGreenSinceEpoch wird nur noch aus Speicher-Kompatibilitaet mitgefuehrt)
+  // seit 6.97: je mindestens 33 (oder zusammen mindestens 100)
+  bool allThree33 = lifeTrAtk >= 33 && lifeTrDef >= 33 && lifeTrSpe >= 33;
+  bool sum100 = ((int)lifeTrAtk + lifeTrDef + lifeTrSpe) >= 100;
+  if ((allThree33 || sum100) && weight <= 66) medals |= MED_FIT;
   uint16_t gained = medals & ~before;
   if (gained) {
     for (int b = 0; b < MED_COUNT; b++) {
@@ -1034,7 +1141,10 @@ void Pet::hatch() {
   shiny = eggShiny;
   ageMinutes = 0;  // el tiempo que paso como huevo (ahora potencialmente largo,
                     // sin eclosion automatica) no debe contar para el nivel
-  farDeclinedAge = 0;  // Zusammenbleiben-Sperre gehoert zum alten Individuum
+  farDeclinedOnce = false;  // Zusammenbleiben-Entscheidung gehoert zum alten Individuum (seit 6.82)
+  glitterOn = false;        // seit 6.84: Glitzern gehoert zum alten Individuum
+  glitterFights = 0;        // seit 6.99
+  resetCooldowns();  // seit 6.80 (siehe newEgg)
   // genes del individuo: 90-110% por stat (cada crianza es unica)
   geneAtk = 90 + random(21);
   geneDef = 90 + random(21);
@@ -1067,6 +1177,7 @@ void Pet::hatch() {
   tripSoloDayEndEpoch = 0;
   everSoloEvent1 = false;  // "Rendezvous" (alternativa): individuo nuevo
   everSoloEvent5 = false;  // "Vagabund" (alternativa): individuo nuevo
+  everSoloEvent6 = false;  // "Beeren-Liebe" (alternativa, seit 6.79): individuo nuevo
   weightGreenSinceEpoch = 0;  // racha de peso para "Top Form": empieza de cero
   // el streak se ancla siempre al dia del nacimiento: asi el primer cuidado
   // el MISMO dia no cuenta todavia, hace falta cruzar al dia siguiente
@@ -1088,18 +1199,33 @@ void Pet::hatch() {
 
 // ¿se dan ya las condiciones para evolucionar? Cada descuido retrasa la
 // evolucion 1 nivel, y ademas tiene que estar bien cuidado en ese momento
-// (ninguna estadistica por debajo de 40). NO evoluciona sola: la dispara el
+// (ninguna estadistica en la zona roja, por debajo de 25; hasta 7.02: 40). NO evoluciona sola: la dispara el
 // usuario tocando al bicho (evolve()), para que vea la transformacion.
 bool Pet::canEvolveNow() const {
   if (isEgg() || sleeping || ceremony != CER_NONE) return false;
   const DexEntry &d = DEX_TBL[speciesId];
   if (d.evolvesTo == 0) return false;
-  return level() >= (uint8_t)(d.evolveLevel + careMistakes) && lowestStat() >= 40;
+  // seit 7.01: Schwelle inkl. Verspaetung, ohne uint8-Ueberlauf. Seit 7.03 sperrt nur noch ein Wert im roten Balkenbereich (< 25, vorher < 40):
+  // dieselbe Grenze wie rote Balken, Beduerfnis-Meldung und traurige Mimik; Schmollen (Fortschrittsseite) und Entwickeln-Knopf nutzen sie ebenfalls
+  return (uint16_t)level() >= evoNeededLevel() && !anyStatRed();
+}
+
+// seit 7.01: Tabellen-Level + Pflegefehler + Verspaetung der vorigen Entwicklung (evoLate). 0 bei Ei/Endform
+uint16_t Pet::evoNeededLevel() const {
+  if (isEgg() || speciesId < 1 || speciesId > DEX_COUNT) return 0;
+  const DexEntry &d = DEX_TBL[speciesId];
+  if (d.evolvesTo == 0) return 0;
+  return (uint16_t)((uint16_t)d.evolveLevel + careMistakes + evoLate);
 }
 
 void Pet::evolve() {
   if (!canEvolveNow()) return;
   const DexEntry &d = DEX_TBL[speciesId];
+  // seit 7.01: wie viele Level ueber der Tabellen-Schwelle (plus Pflegefehler) das Pokemon jetzt ist, bleibt als Verspaetung erhalten: wer die
+  // Entwicklung aufschiebt, verschiebt auch die naechste um genau so viele Level, der Abstand zwischen den Entwicklungen bleibt gleich.
+  // Die Verspaetung ist kumulativ (ein frueherer Aufschub steckt schon im Level) und zaehlt jeden Grund (Ablehnen, Werte < 25 (bis 7.02: 40), Schlaf)
+  { int late = (int)level() - ((int)d.evolveLevel + (int)careMistakes);
+    evoLate = (uint8_t)(late < 0 ? 0 : (late > 255 ? 255 : late)); }
   prevSpeciesId = speciesId;
   int16_t next = d.evolvesTo;
   const BranchRule *br = findBranch(speciesId);
@@ -1254,6 +1380,25 @@ uint8_t Pet::battleResult(bool won, int16_t oppDex, uint8_t blockedHits) {
   return gained;
 }
 
+// Streit beim Bluetooth-Treffen (seit 6.79): nach dem Streit +10 auf einen
+// zufaelligen Kampfwert (0 = ATK, 1 = DEF, 2 = SPD). Zaehlt wie Training:
+// Tope 100, zaehlt fuer "Top Form" (Lebenszeit). Gibt den tatsaechlich
+// angewendeten Zuwachs zurueck (0, wenn der Wert schon bei 100 war).
+uint8_t Pet::fightBonus(uint8_t &which) {
+  which = (uint8_t)random(3);
+  if (ceremony != CER_NONE || isEgg()) return 0;
+  uint8_t *tr = (which == 0) ? &trAtk : (which == 1) ? &trDef : &trSpe;
+  uint8_t *life = (which == 0) ? &lifeTrAtk : (which == 1) ? &lifeTrDef : &lifeTrSpe;
+  uint8_t before = *tr;
+  int v = (int)before + FIGHT_BONUS_POINTS;
+  *tr = (uint8_t)(v > 100 ? 100 : v);
+  uint8_t applied = *tr - before;
+  if (*life < 255 - applied) *life += applied; else *life = 255;
+  checkMedals();
+  save();
+  return applied;
+}
+
 void Pet::addSteps(uint32_t n) {
   if (!n) return;
   uint32_t before = totalSteps;
@@ -1333,11 +1478,16 @@ SleepAction Pet::sleepTap() {
 bool Pet::clean() {
   if (ceremony != CER_NONE) return false;
   if (poops == 0 && hygiene >= 25 && bathOnCooldown()) return false;
+  // seit 6.84: war die Hygiene vor dem Putzen mindestens 90, landet sie sicher bei 100 und das Pokemon glitzert (bis ein Haeufchen
+  // erscheint oder die Hygiene sinkt); dafuer +2 statt +1 Bindung
+  bool shine = (hygiene >= 90);
   poops = 0;
-  hygiene = clamp100(hygiene + 20);
+  hygiene = clamp100(hygiene + (hygiene >= 70 ? 10 : 20));  // seit 6.93: ab Hygiene 70 nur +10 (sonst +20); >= 90 fuehrt weiter sicher zu 100
+  glitterOn = shine;
+  glitterFights = 0;  // seit 6.99: jedes neue Glitzern (Putzen mit Hygiene >= 90) beginnt mit null Kaempfen
   bathCooldownUntilEpoch = lastSeenEpoch ? lastSeenEpoch + 1800UL : 0;  // 30 min
   heartUntil = millis() + HEART_MS;
-  addBond(1);
+  addBond(shine ? 2 : 1);
   registerCare();
   save();
   return true;
@@ -1372,6 +1522,8 @@ PetMood Pet::mood() const {
 }
 
 void Pet::save() {
+  markRunReady();  // seit 6.95
+  updateAgeRecord();  // seit 6.82: Rekord vor dem Speichern nachziehen
   ticksSinceSave = 0;
   pendingSave = false;
   prefs.putUChar("full", fullness);
@@ -1397,6 +1549,7 @@ void Pet::save() {
   prefs.putShort("eggT2", eggTarget);
   prefs.putUChar("crack", eggTaps);
   prefs.putUChar("mist", careMistakes);
+  prefs.putUChar("evolate", evoLate);   // seit 7.01
   prefs.putUChar("pstrk", petStreak);
   prefs.putUChar("lvmist", levelAtLastMistake);
   prefs.putUInt("mistep", lastMistakeEpoch);
@@ -1422,7 +1575,11 @@ void Pet::save() {
   prefs.putUInt("bathcd", bathCooldownUntilEpoch);
   prefs.putUInt("carecd", caressCooldownUntilEpoch);
   prefs.putUInt("berrycd", berryCooldownUntilEpoch);
-  prefs.putUInt("fardec", farDeclinedAge);
+  prefs.putBool("fardec1", farDeclinedOnce);
+  prefs.putBool("glit", glitterOn);
+  prefs.putUChar("glfight", glitterFights);   // seit 6.99
+  prefs.putUShort("bage", bestAgeDays);
+  prefs.putUInt("rdyage", runReadyAgeMin);   // seit 6.95
   prefs.putUChar("evodec", evoDeclinedLv);
   prefs.putBool("evodec1", evoDeclinedOnce);
   prefs.putUChar("pslot", poopSlotsDone);
@@ -1443,6 +1600,7 @@ void Pet::save() {
   prefs.putUInt("relday", lastReleaseDay);
   prefs.putUInt("relcd", releaseLockUntilEpoch);
   prefs.putBytes("favs", favorites, sizeof(favorites));
+  prefs.putUChar("favmiss", favMiss);   // seit 7.00
   prefs.putUChar("pdtier", lastPokedexTier);
   prefs.putUChar("bond", bond);
   prefs.putUChar("lifeatk", lifeTrAtk);
@@ -1456,6 +1614,7 @@ void Pet::save() {
   prefs.putUInt("solodend", tripSoloDayEndEpoch);
   prefs.putBool("soloev1", everSoloEvent1);
   prefs.putBool("soloev5", everSoloEvent5);
+  prefs.putBool("soloev6", everSoloEvent6);
   prefs.putUChar("bondtoday", bondThisHour);
   prefs.putUChar("negl", neglectTicks);
   prefs.putUInt("bondhr", bondHourRef);
@@ -1507,6 +1666,7 @@ void Pet::load() {
   }
   eggTaps = prefs.getUChar("crack", 0);
   careMistakes = prefs.getUChar("mist", 0);
+  evoLate = prefs.getUChar("evolate", 0);   // seit 7.01 (alter Spielstand: 0 = verhaelt sich wie bisher)
   petStreak = prefs.getUChar("pstrk", 0);
   levelAtLastMistake = prefs.getUChar("lvmist", 0);
   lastMistakeEpoch = prefs.getUInt("mistep", 0);
@@ -1531,12 +1691,16 @@ void Pet::load() {
   bathCooldownUntilEpoch = prefs.getUInt("bathcd", 0);
   caressCooldownUntilEpoch = prefs.getUInt("carecd", 0);
   berryCooldownUntilEpoch = prefs.getUInt("berrycd", 0);
-  farDeclinedAge = prefs.getUInt("fardec", 0);
-  // Plausibilitaet: declineFarewell() setzt Alter+1440 und das Alter sinkt nie,
-  // also kann der Wert nie groesser als Alter+1440 sein. Alles darueber ist ein
-  // Rest eines frueheren Individuums (frueher wurde er beim Schluepfen nicht
-  // zurueckgesetzt) und wuerde die Frage grundlos sperren
-  if (farDeclinedAge > ageMinutes + 1440) farDeclinedAge = 0;
+  farDeclinedOnce = prefs.getBool("fardec1", false);
+  glitterOn = prefs.getBool("glit", false);
+  glitterFights = prefs.getUChar("glfight", 0);   // seit 6.99 (alter Spielstand: 0)
+  bestAgeDays = prefs.getUShort("bage", 0);
+  // Uebernahme aus dem alten Format (bis 6.81: Wiederholsperre "fardec" = Alter+1440 beim Ablehnen): laeuft die Sperre noch,
+  // gilt das als "einmal abgelehnt". Werte weit ueber Alter+1440 sind Reste eines frueheren Individuums und werden ignoriert
+  {
+    uint32_t legacy = prefs.getUInt("fardec", 0);
+    if (!farDeclinedOnce && legacy > ageMinutes && legacy <= ageMinutes + 1440) farDeclinedOnce = true;
+  }
   evoDeclinedLv = prefs.getUChar("evodec", 0);
   evoDeclinedOnce = prefs.getBool("evodec1", false);
   poopSlotsDone = prefs.getUChar("pslot", 0);
@@ -1558,6 +1722,7 @@ void Pet::load() {
   releaseLockUntilEpoch = prefs.getUInt("relcd", 0);
   // Altstaende (<= 6.68) ohne Sperrende: release() faellt auf den Tagesvergleich mit lastReleaseDay zurueck
   prefs.getBytes("favs", favorites, sizeof(favorites));
+  favMiss = prefs.getUChar("favmiss", 0);   // seit 7.00 (alter Spielstand: 0)
   lastPokedexTier = prefs.getUChar("pdtier", pokedexTierNum());
   // seit 6.28: wird der Pokedex groesser (z.B. 386 -> 493 Arten), sinkt der
   // Prozentwert und damit die Stufe. Die zuletzt gemeldete Stufe wird dann auf
@@ -1576,8 +1741,11 @@ void Pet::load() {
   tripSoloDayEndEpoch = prefs.getUInt("solodend", 0);
   everSoloEvent1 = prefs.getBool("soloev1", false);
   everSoloEvent5 = prefs.getBool("soloev5", false);
+  everSoloEvent6 = prefs.getBool("soloev6", false);
   bondThisHour = prefs.getUChar("bondtoday", 0);
   neglectTicks = prefs.getUChar("negl", 0);
+  runReadyAgeMin = prefs.getUInt("rdyage", 0);   // seit 6.95
+  markRunReady();   // alter Spielstand mit schon weglaufbereitem Pokemon: Alter ab jetzt festhalten
   bondHourRef = prefs.getUInt("bondhr", 0);
   medals = prefs.getUShort("medal", 0);
   totalMedals = prefs.getUShort("tmedal", 0);
