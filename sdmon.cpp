@@ -115,6 +115,7 @@ bool PmdMon::load(uint16_t dexNum, bool shiny) {
   for (int attempt = 1; attempt <= 3; attempt++) {
     const char *why = "";
     int rc = loadTry(dexNum, shiny, &why);
+    lastRc = (uint8_t)rc;   // seit 8.02: fuer die Meldung "SD nicht erkannt" statt "Keine Sprites"
     if (rc == 0) {
       if (attempt > 1) Serial.printf("[SD] dex=%u geladen nach Versuch %d\n", dexNum, attempt);
       return true;
@@ -171,15 +172,36 @@ const uint8_t *SdThumbs::get(int16_t dex) const {
 static uint32_t sdLastMountTry = 0;
 static bool sdMountTried = false;
 
-bool sdBegin() {
-  sdLastMountTry = millis();
-  sdMountTried = true;
+// seit 8.02: Einbinden beim Start mit mehreren Versuchen und festem 20-MHz-Takt. Ein einzelner Fehlversuch beim
+// Einschalten (Versorgung noch nicht stabil, Karte nach einem Neustart/Spannungseinbruch noch nicht bereit) soll nicht
+// mehr "keine Sprites, leeres Pokedex bis zum naechsten Neustart" bedeuten.
+#define SD_BOOT_TRIES 3
+#ifndef SDMMC_FREQ_DEFAULT
+#define SDMMC_FREQ_DEFAULT 20000
+#endif
+#define SD_FREQ_KHZ SDMMC_FREQ_DEFAULT   // 20 MHz
+
+static bool sdTryMount() {
   SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_DATA);
   // seit 6.73: NIE automatisch formatieren. Frueher stand hier format_if_mount_failed=true: ein kurzer
   // Kontaktfehler beim Einschalten haette die Karte formatiert und alle Sprites geloescht. Eine leere/
   // unlesbare Karte wird nur noch auf ausdruecklichen Wunsch formatiert (USB-Befehl SDFORMAT, siehe
   // sdSerialCommand; der Web-Installer fragt vorher nach).
-  sdReady = SD_MMC.begin("/sdcard", true /* modo 1-bit */, false /* nie formatieren */);
+  return SD_MMC.begin("/sdcard", true /* modo 1-bit */, false /* nie formatieren */, SD_FREQ_KHZ);
+}
+
+bool sdBegin() {
+  sdMountTried = true;
+  sdReady = false;
+  for (int i = 0; i < SD_BOOT_TRIES && !sdReady; i++) {
+    if (i > 0) {
+      SD_MMC.end();
+      delay(150UL * i);   // 150, 300 ms
+    }
+    sdReady = sdTryMount();
+    if (!sdReady) Serial.printf("[SD] Start: Einbinden Versuch %d von %d fehlgeschlagen\n", i + 1, SD_BOOT_TRIES);
+  }
+  sdLastMountTry = millis();
   if (sdReady) {
     Serial.printf("SD montada: %llu MB\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
     SD_MMC.mkdir("/mons");
@@ -200,12 +222,33 @@ bool sdRemount(uint32_t minGapMs) {
   Serial.println("[SD] binde SD neu ein ...");
   SD_MMC.end();
   delay(30);
-  SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_DATA);
-  sdReady = SD_MMC.begin("/sdcard", true /* 1-bit */, false /* nie formatieren */);
+  sdReady = sdTryMount();
   Serial.println(sdReady ? "[SD] neu eingebunden: ok" : "[SD] neu einbinden fehlgeschlagen");
   if (sdReady) SD_MMC.mkdir("/mons");
   if (sdReady && !thumbs.loaded) thumbs.load();
   return sdReady;
+}
+
+// seit 8.02: SD-Selbstheilung (jeder Durchlauf von loop()). Ist die Karte nicht eingebunden oder fehlen die Miniaturen,
+// wird in wachsenden Abstaenden neu versucht (nach 2, 4, 8, 16 s, danach alle 30 s) statt nur einmal nach 60 s; die
+// Miniaturen werden auch bei eingebundener Karte nachgeladen (bis 8.01 nur zusammen mit dem Neueinbinden). Fehlt das
+// Haupt-Sprite (spriteMissing), wird es nach der Wiederkehr sofort neu geladen. Rueckgabe true = Karte/Miniaturen gerade
+// wieder da (der Aufrufer zeichnet dann eine offene Pokedex-Seite neu).
+bool sdHeal(bool spriteMissing) {
+  static uint32_t nextTry = 0;
+  static uint8_t n = 0;
+  if (sdReady && thumbs.loaded) { n = 0; nextTry = 0; return false; }
+  if (n >= 10) return false;   // gibt nach rund 3,5 Minuten auf (z.B. thumbs.bin fehlt wirklich); ensureMon() versucht weiter
+  uint32_t now = millis();
+  if (nextTry == 0) nextTry = now + 2000UL;
+  if ((int32_t)(now - nextTry) < 0) return false;
+  nextTry = now + ((n < 4) ? (2000UL << n) : 30000UL);   // 2, 4, 8, 16 s, danach alle 30 s
+  n++;
+  bool ok;
+  if (!sdReady) { sdRemount(0); ok = sdReady; }   // bindet neu ein und laedt dabei auch die Miniaturen
+  else ok = thumbs.load();                         // Karte da, aber Miniaturen fehlen (Lesefehler beim Start)
+  if (ok && spriteMissing) sdDirty = true;         // Karte wieder lesbar: fehlendes Sprite sofort neu laden
+  return ok;
 }
 
 // Formatieren NUR auf ausdruecklichen Wunsch (USB-Befehl SDFORMAT). Eine bereits lesbare Karte wird nie
@@ -216,7 +259,7 @@ bool sdFormatNow() {
   SD_MMC.end();
   delay(30);
   SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_DATA);
-  sdReady = SD_MMC.begin("/sdcard", true /* 1-bit */, true /* formatieren, falls Einbinden scheitert */);
+  sdReady = SD_MMC.begin("/sdcard", true /* 1-bit */, true /* formatieren, falls Einbinden scheitert */, SD_FREQ_KHZ);
   sdLastMountTry = millis();
   sdMountTried = true;
   if (sdReady) {

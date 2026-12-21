@@ -36,7 +36,7 @@
 
 // Version del firmware. Subir este numero en cada release (y manifest.json para
 // el instalador web). Se muestra en la pantalla de ajustes y por serie al arrancar.
-#define FW_VERSION "7.14"
+#define FW_VERSION "7.17"
 
 // Pokedex-Regionen. Jede Region beginnt auf einer neuen Seite (16 Arten pro
 // Seite, die letzte Seite einer Region kann halb leer sein): Kanto 10 Seiten,
@@ -327,6 +327,7 @@ bool battleHeart = false;        // seit 7.01: Herz-Bonus gilt fuer diesen Kampf
 bool battleHeartShield = false;  // seit 7.01: der laufende gegnerische Angriff wird vom Herzschild abgewehrt (beim Abschuss gewuerfelt, wie battleWillMiss)
 uint8_t gPmdTintAmt = 0;         // seit 7.01: Farbstich (0..255) fuer den naechsten drawPmdActM-Aufruf (Herzangriff: der getroffene Gegner pulsiert rosa); 0 = aus, Zeichnung unveraendert
 uint16_t gPmdTintCol = 0;        // seit 7.01: Farbe dieses Stichs
+uint8_t battleShotType = 0;      // seit 8.00: Typ des laufenden Angriffs (beim Abschuss gewuerfelt: Haupttyp 2/3, Nebentyp 1/3); bestimmt Geschoss, Aufprall und Schaden
 uint8_t battleBonusRoll = 0;     // seit 7.01: Wurf 0..99 des laufenden Angriffs fuer die Bonus-Toepfe; eigener Angriff: Glitzer-Treffer / Herzangriff, gegnerischer: Herzschild
 #ifndef BATTLE_SHOT_START
 #define BATTLE_SHOT_START 30   // Startversatz des Geschosses in Richtung Gegner (px)
@@ -893,6 +894,23 @@ void setup() {
   // y nadie lo vacia) -> con timeout 0 los mensajes se descartan
   Serial.setTxTimeoutMs(0);
   Serial.printf("TamaPoke fw v%s\n", FW_VERSION);  // seit 7.12 liest der Web-Installer diese Zeile (frischer Start + Version): Wortlaut nicht aendern
+  {  // seit 8.02: Grund des letzten Neustarts ins Serial-Log (BROWNOUT = Versorgung eingebrochen, z.B. ohne Akku an einer Powerbank)
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char *rn;
+    switch (rr) {
+      case ESP_RST_POWERON:   rn = "Einschalten"; break;
+      case ESP_RST_EXT:       rn = "Reset-Pin"; break;
+      case ESP_RST_SW:        rn = "Software-Neustart"; break;
+      case ESP_RST_PANIC:     rn = "Absturz (PANIC)"; break;
+      case ESP_RST_INT_WDT:   rn = "Watchdog (INT_WDT)"; break;
+      case ESP_RST_TASK_WDT:  rn = "Watchdog (TASK_WDT)"; break;
+      case ESP_RST_WDT:       rn = "Watchdog (WDT)"; break;
+      case ESP_RST_DEEPSLEEP: rn = "Tiefschlaf"; break;
+      case ESP_RST_BROWNOUT:  rn = "Unterspannung (BROWNOUT)"; break;
+      default:                rn = "anderer Grund"; break;
+    }
+    Serial.printf("[Boot] Reset-Grund: %s (%d)\n", rn, (int)rr);
+  }
   loadLang();  // idioma guardado (ES por defecto)
   loadLook();  // Optik A/B
   {
@@ -917,6 +935,10 @@ void setup() {
               // (posible causa de que a veces haga falta pulsar PWR dos veces
               // tras un apagado total: el primer intento de gfx->begin()
               // corria antes de que el rail estuviera realmente estable)
+
+  // seit 8.02: SD VOR dem Einschalten des Displays einbinden (das Display ist der groesste Lastsprung beim Start);
+  // die Miniaturen werden weiter unten geladen
+  sdBegin();
 
   // QSPI a 80MHz (por defecto 40): el flush del framebuffer es el cuello de
   // botella del fps (~56ms a 40MHz). Si el panel mostrara basura, bajar a 40M.
@@ -944,7 +966,6 @@ void setup() {
   bool tripWasInterrupted = pet.tripActiveFlag;  // vor syncClock() gecapturado:
                                                     // syncClock() podria borrarlo
                                                     // si se cruzo el sueno forzado
-  sdBegin();
   thumbs.load();
 
   // reloj real: aplica el tiempo que estuvo apagado
@@ -973,19 +994,27 @@ void setup() {
 
 // carga/descarga el sprite de SD cuando cambia la especie
 void ensureMon() {
-  // seit 6.72: ist das Sprite zur aktuellen Art nicht geladen (SD-Aussetzer), alle 60 s neu versuchen,
+  // seit 6.72: ist das Sprite zur aktuellen Art nicht geladen (SD-Aussetzer), neu versuchen (bis 8.01 alle 60 s, seit 8.02 gestaffelt),
   // statt fuer immer ohne Sprite zu bleiben, bis die Art wechselt oder das Geraet neu startet
   static uint32_t nextMonRetry = 0;
+  static uint8_t monFails = 0;   // seit 8.02: Wiederholungen gestaffelt (3, 5, 8, 12, danach alle 20 s) statt immer 60 s
   if (pet.speciesId == monFor && monShinyFor == pet.shiny && !sdDirty) {
     if (!pmd.loaded && !mon.loaded && pet.speciesId >= 1 && pet.speciesId <= DEX_COUNT &&
         (int32_t)(millis() - nextMonRetry) >= 0) {
-      nextMonRetry = millis() + 60000UL;
       pmd.load(pet.speciesId, pet.shiny);
       if (!pmd.loaded) mon.load(pet.speciesId, pet.shiny);
+      if (pmd.loaded || mon.loaded) monFails = 0;
+      else if (monFails < 250) monFails++;
+      {
+        static const uint8_t gapS[5] = {3, 5, 8, 12, 20};
+        uint8_t k = monFails ? ((monFails > 5 ? 5 : monFails) - 1) : 0;
+        nextMonRetry = millis() + 1000UL * gapS[k];
+      }
     }
     return;
   }
-  nextMonRetry = millis() + 60000UL;
+  monFails = 0;
+  nextMonRetry = millis() + 3000UL;   // erster Neuversuch nach 3 s (bis 8.01: 60 s)
   sdDirty = false;
   monFor = pet.speciesId;
   monShinyFor = pet.shiny;
@@ -997,6 +1026,32 @@ void ensureMon() {
   if (pet.speciesId >= 1 && pet.speciesId <= DEX_COUNT) {
     pmd.load(pet.speciesId, pet.shiny);          // principal: PMD
     if (!pmd.loaded) mon.load(pet.speciesId, pet.shiny);  // respaldo: B/N
+  }
+}
+
+// seit 7.15: Stromsparen im Schrittzaehler-Ausflug bei dunklem Display. Im Ausflug ist das Display nach 90 s ohne Beruehrung dunkel (oder per
+// PWR-Taste aus); dann wird nur noch gezaehlt. Bis 7.14 lief die Hauptschleife dabei ohne Pause mit vollem Takt (240 MHz), obwohl in jedem
+// Durchlauf fast nichts zu tun ist. Jetzt gilt, solange Ausflug UND Display dunkel/aus: Prozessor auf DARK_CPU_MHZ und nach jedem Durchlauf
+// DARK_LOOP_PAUSE_MS Pause (der Prozessor schlaeft darin). Der Peripherie-Takt (APB 80 MHz: I2C, SPI, I2S, USB) und die Zeitbasis (millis,
+// FreeRTOS-Tick) aendern sich dabei nicht; imuPoll() fragt weiter alle 40 ms ab (mit der Pause 40-43 ms). Wird das Display wieder eingeschaltet
+// oder der Ausflug beendet, gilt sofort wieder der alte Takt, noch bevor das erste Bild gezeichnet wird (Aufruf in loop() nach updateBrightness).
+// Abschalten: DARK_CPU_MHZ auf 240 setzen (kein Taktwechsel) und/oder DARK_LOOP_PAUSE_MS auf 0 (keine Pause).
+#define DARK_CPU_MHZ 80
+#define DARK_LOOP_PAUSE_MS 2
+static bool darkSaving = false;      // true = Sparmodus aktiv (Ausflug + Display dunkel/aus)
+static uint32_t normalCpuMhz = 240;  // Takt vor dem Wechsel (normal 240); wird beim Beenden wiederhergestellt
+
+static void darkTripPowerSave() {
+  const bool want = tripOpen && (screenDark || screenOff);
+  if (want == darkSaving) return;
+  darkSaving = want;
+  if (want) {
+    normalCpuMhz = getCpuFrequencyMhz();
+    if (normalCpuMhz > DARK_CPU_MHZ) setCpuFrequencyMhz(DARK_CPU_MHZ);
+    Serial.printf("[PWR] Sparmodus an (Ausflug, Display dunkel): CPU %u MHz, Pause %u ms\n", (unsigned)getCpuFrequencyMhz(), (unsigned)DARK_LOOP_PAUSE_MS);
+  } else {
+    if (getCpuFrequencyMhz() != normalCpuMhz) setCpuFrequencyMhz(normalCpuMhz);
+    Serial.printf("[PWR] Sparmodus aus: CPU %u MHz\n", (unsigned)getCpuFrequencyMhz());
   }
 }
 
@@ -1024,6 +1079,7 @@ void loop() {
   visitTick();
   handleTouch();
   handleSerial();
+  if (sdHeal(!pmd.loaded && !mon.loaded)) galleryDirty = true;  // seit 8.02: SD-Selbstheilung; eine offene Pokedex-Seite danach neu zeichnen
   ensureMon();
 
   // ausflug/trip: sondea el sensor de pasos cada vuelta del loop, no solo al
@@ -1062,6 +1118,7 @@ void loop() {
   }
 
   updateBrightness(now);
+  darkTripPowerSave();  // seit 7.15: nach updateBrightness (screenDark ist jetzt aktuell), vor dem ersten Bild
 
   // vuelca el autoguardado periodico SOLO con la pantalla atenuada/apagada o
   // durmiendo: la escritura a NVS congela ~1s ambos cores (caché de flash off),
@@ -1114,6 +1171,9 @@ void loop() {
     lastRender = now;
     render();
   }
+
+  // seit 7.15: im dunklen Ausflug nach jedem Durchlauf kurz schlafen, statt ohne Pause weiterzudrehen (siehe darkTripPowerSave)
+  if (darkSaving) delay(DARK_LOOP_PAUSE_MS);
 }
 
 // brillo segun inactividad (proteccion del AMOLED) + apagado total a los 10 min
@@ -4168,8 +4228,7 @@ void renderStarterSelect() {
     if (th) drawThumb(th, 76, ry - 5, 3, false);
     gfx->setTextColor(UI_INK);
     gfx->setTextSize(3);
-    gfx->setCursor(178, ry + 24);
-    gfx->print(dexName(d));
+    printUmlaut(dexName(d), 178, ry + 24, 3, UI_INK);   // seit 8.00 mit Umlaut-Punkten
   }
   gfx->flush();
 }
@@ -4561,12 +4620,11 @@ void render() {
         gfx->setCursor(CX - (int)strlen(l3) * 6, 259);
         gfx->print(l3);
       } else {
-        char q[28];
+        char q[40];
         snprintf(q, sizeof(q), T(S_RELEASE_FMT), dexName(pet.speciesId));
         gfx->setTextColor(UI_INK);
         gfx->setTextSize(2);
-        gfx->setCursor(CX - strlen(q) * 6, 203);  // seit 6.53: mittig zwischen Kastenrand (168) und Buttons (252)
-        gfx->print(q);
+        printUmlaut(q, CX - umlautLen(q) * 6, 203, 2, UI_INK);  // seit 6.53: mittig zwischen Kastenrand (168) und Buttons (252); seit 8.00 mit Umlaut-Punkten
         gfx->fillRoundRect(118, 252, 100, 52, 12, UI_BAR_OK);
         gfx->setTextColor(UI_WHITE);
         gfx->setCursor(118 + (100 - (int)strlen(T(S_YES)) * 12) / 2, 270);
@@ -5000,8 +5058,9 @@ void renderGame() {
 
 // dano = ataque/defensa * multiplicador de tipo (en octavos); minimo 3, para
 // que un golpe nunca se sienta como "no paso nada"
-uint16_t battleDamage(uint16_t atk, uint16_t def, uint8_t atkType, uint8_t defType) {
+uint16_t battleDamage(uint16_t atk, uint16_t def, uint8_t atkType, uint8_t defType, uint8_t defType2 = TYPE_NONE) {
   uint32_t mult8 = TYPE_CHART[atkType][defType];
+  if (defType2 != TYPE_NONE) mult8 = mult8 * TYPE_CHART[atkType][defType2] / 8;   // seit 8.00: der Verteidiger hat zwei Typen: beide Faktoren (in Achteln) multiplizieren, 0 bleibt 0
   uint32_t base = (uint32_t)atk * 22 / (def ? def : 1);
   uint32_t dmg = base * mult8 / 8;
   if (dmg < 3) dmg = 3;
@@ -5184,6 +5243,10 @@ void stepBattle() {
     battlePhaseUntil = now + 550;  // tiempo de vuelo del proyectil
     // seit 6.96: beim Abschuss gewuerfelt (Schild-Optik). Seit 7.01 zusaetzlich der Bonus-Wurf (siehe HEART_SHIELD_PCT)
     battleBonusRoll = (uint8_t)random(100);
+    {   // seit 8.00: Angriffstyp je Angriff: Haupttyp 2/3, Nebentyp 1/3 (ohne Nebentyp immer der Haupttyp); Geschoss, Aufprall und Schaden nutzen diesen Typ
+      const DexEntry &ae = DEX_TBL[battleTurn == 0 ? pet.speciesId : battleOppDex];
+      battleShotType = (ae.type2 != TYPE_NONE && random(3) == 2) ? ae.type2 : ae.type;
+    }
     battleHeartShield = false;
     if (battleTurn == 0) {
       battleWillMiss = random(100) < battleMissChance(true);
@@ -5203,11 +5266,10 @@ void stepBattle() {
       if (!weAttack) { battleBlockedHits++; if (battleHeartShield) battleFx = 3; else if (battleGlitter) battleFx = 1; }  // el rival fallo contra nosotros: lo abrimos (seit 6.96: mit Glitzern = Glitzer-Schild; seit 7.01: Herzschild = 3)
       sfxPlay(SFX_MISS);
     } else {
-      uint8_t atkType = DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type;
-      uint8_t defType = DEX_TBL[weAttack ? battleOppDex : pet.speciesId].type;
+      const DexEntry &defE = DEX_TBL[weAttack ? battleOppDex : pet.speciesId];
       uint16_t atk = weAttack ? battleEffAtk() : battleOppAtk;
       uint16_t def = weAttack ? battleOppDef : battleEffDef();
-      uint16_t dmg = battleDamage(atk, def, atkType, defType);
+      uint16_t dmg = battleDamage(atk, def, battleShotType, defE.type, defE.type2);   // seit 8.00: gewuerfelter Angriffstyp gegen beide Typen des Verteidigers
       // con sobrepeso/Erschoepfung: seit 6.88 30% de posibilidades (vorher 50%) de que el golpe del rival sea
       // inesperadamente fuerte (+50% de dano) -- para meterle tension
       bool heavyHit = !weAttack && battleHandicap() && random(100) < 30;
@@ -5283,6 +5345,22 @@ static void shotStar(int cx, int cy, int rO, int rI, float an, uint16_t lo, uint
     int r0 = (i & 1) ? rI : rO, r1 = (i & 1) ? rO : rI;
     gfx->fillTriangle(cx, cy, cx + (int)(cosf(a0) * r0), cy + (int)(sinf(a0) * r0), cx + (int)(cosf(a1) * r1), cy + (int)(sinf(a1) * r1), (i & 2) ? hi : lo);
   }
+}
+// vierzackiger Funkenstern aus vier schmalen Dreiecken mit dunklem Rand (seit 8.00, Fee); core = Kern (hasCore) in Sternmitte
+static void shotStar4(int x, int y, int L, uint16_t col, uint16_t edge, uint16_t core, bool hasCore) {
+  if (L <= 0) return;
+  int w = (L + 2) / 3;
+  if (w < 1) w = 1;
+  static const int8_t DX[4] = { 1, -1, 0, 0 }, DY[4] = { 0, 0, 1, -1 };
+  for (int pass = 0; pass < 2; pass++) {
+    int LL = pass == 0 ? L + 2 : L, ww = pass == 0 ? w + 1 : w;
+    uint16_t c = pass == 0 ? edge : col;
+    for (int k = 0; k < 4; k++) {
+      int dx = DX[k], dy = DY[k], px = -dy, py = dx;
+      gfx->fillTriangle(x + px * ww, y + py * ww, x + dx * LL, y + dy * LL, x - px * ww, y - py * ww, c);
+    }
+  }
+  if (hasCore) gfx->fillCircle(x, y, w, core);
 }
 void drawBattleShot(uint8_t type, int cx, int cy, int d, uint32_t now) {
   int fl = (int)((now / 60) % 3);
@@ -5429,6 +5507,24 @@ void drawBattleShot(uint8_t type, int cx, int cy, int d, uint32_t now) {
         }
       }
     } break;
+    case TYPE_FAIRY: {                                             // Feenstaub: rosa Zauberkugel, dahinter ein Schweif aus funkelnden Sternchen (seit 8.00)
+      uint16_t f1 = C565(0xe8, 0x78, 0xb0), f2 = C565(0xf8, 0xa8, 0xd0), f3 = C565(0xff, 0xe0, 0xf0), f4 = C565(0xa8, 0xe8, 0xff), fd = C565(0xb8, 0x48, 0x88);
+      for (int k = 0; k < 5; k++) {
+        int tw = (int)((now / 70 + k) % 3);
+        int L = (12 - k) + (tw == 0 ? 1 : (tw == 2 ? -1 : 0));
+        shotStar4(X(-26 - k * 15), cy + (int)(sinf(an * 1.3f + k * 1.7f) * 11), L, (k & 1) ? f2 : f3, fd, WHT, k < 3);
+      }
+      for (int k = 0; k < 4; k++) {
+        int px = X(-12 - k * 14), py = cy - 15 + (int)((now / 40 + k * 17) % 30);
+        gfx->fillRect(px - 1, py - 1, 5, 5, fd);
+        gfx->fillRect(px, py, 3, 3, (k & 1) ? f4 : f2);
+      }
+      gfx->fillCircle(cx, cy, 16, fd); gfx->fillCircle(cx, cy, 14, f1); gfx->fillCircle(cx, cy, 11, f2); gfx->fillCircle(cx, cy, 6, f3); gfx->fillCircle(cx, cy, 3, WHT);
+      for (int k = 0; k < 2; k++) {
+        float a = an * 1.6f + k * 3.1416f;
+        shotStar4(cx + (int)(cosf(a) * 24), cy + (int)(sinf(a) * 24), 5, f4, fd, WHT, true);
+      }
+    } break;
     case TYPE_DARK: {                                              // Finsterkugel mit Reisszaehnen
       uint16_t k1 = C565(0x14, 0x0c, 0x24), k2 = C565(0x32, 0x20, 0x54), k3 = C565(0x90, 0x50, 0xd0);
       gfx->fillTriangle(X(-6), cy - 12, X(-6), cy + 12, X(-40 - fl * 3), cy, k2);
@@ -5453,7 +5549,7 @@ void drawBattleShot(uint8_t type, int cx, int cy, int d, uint32_t now) {
 
 // Aufprallfunke in Typfarbe (seit 6.65): kurzer Strahlenkranz am Ziel, p = 0..100 (Fortschritt), strong = harter Treffer.
 void drawBattleImpact(uint8_t type, int cx, int cy, int p, bool strong) {
-  static const uint16_t COL[18][2] = {
+  static const uint16_t COL[19][2] = {
     { C565(0xe8, 0xe8, 0xf0), C565(0xff, 0xff, 0xff) }, { C565(0xff, 0x8a, 0x20), C565(0xff, 0xd8, 0x50) },
     { C565(0x4a, 0x9c, 0xf0), C565(0xa8, 0xdc, 0xff) }, { C565(0x68, 0xd0, 0x48), C565(0xb8, 0xf0, 0x90) },
     { C565(0xff, 0xe8, 0x40), C565(0xff, 0xfb, 0xc8) }, { C565(0x4c, 0x9c, 0xd8), C565(0xe4, 0xf8, 0xff) },
@@ -5463,8 +5559,9 @@ void drawBattleImpact(uint8_t type, int cx, int cy, int p, bool strong) {
     { C565(0x78, 0x58, 0xb0), C565(0xb0, 0x90, 0xe0) }, { C565(0x60, 0x90, 0xf8), C565(0xa0, 0xe8, 0xff) },
     { C565(0xa8, 0xd0, 0xf0), C565(0xff, 0xff, 0xff) }, { C565(0x90, 0x50, 0xd0), C565(0x32, 0x20, 0x54) },
     { C565(0xb4, 0xbc, 0xcc), C565(0xe8, 0xee, 0xf8) },
-    { C565(0xff, 0x5c, 0x8c), C565(0xff, 0xe4, 0xf0) } };   // 17 = Herzangriff (seit 7.01), kein Pokemon-Typ
-  if (type > 17) type = 0;
+    { C565(0xf0, 0x90, 0xb8), C565(0xff, 0xff, 0xff) },     // 17 = Fee (seit 8.00)
+    { C565(0xff, 0x5c, 0x8c), C565(0xff, 0xe4, 0xf0) } };   // 18 = Herzangriff (seit 7.01 als 17), kein Pokemon-Typ
+  if (type > 18) type = 0;
   uint16_t c1 = COL[type][0], c2 = COL[type][1];
   int rad = 8 + p * (strong ? 44 : 30) / 100;
   int flash = (100 - p) * (strong ? 26 : 18) / 100;
@@ -5479,8 +5576,23 @@ void drawBattleImpact(uint8_t type, int cx, int cy, int p, bool strong) {
     gfx->drawLine(x0, y0, x1, y1, c1); gfx->drawLine(x0 + 1, y0, x1 + 1, y1, c1);
     if (type == TYPE_WATER || type == TYPE_POISON || type == TYPE_GROUND || type == TYPE_BUG) gfx->fillCircle(x1, y1, 3, c2);   // Tropfen / Brocken
     else if (type == TYPE_ICE) { gfx->drawLine(x1 - 3, y1, x1 + 3, y1, c2); gfx->drawLine(x1, y1 - 3, x1, y1 + 3, c2); }          // Eiskristalle
+    else if (type == TYPE_FAIRY) shotStar4(x1, y1, p < 60 ? 5 : 4, c2, C565(0xb8, 0x48, 0x88), 0, false);                           // Feenfunken: kleine Sterne (seit 8.00)
     else gfx->fillRect(x1 - 1, y1 - 1, 3, 3, c2);
   }
+}
+
+// seit 8.00: Typschilder ueber den Pokemon (Variante B): Haupttyp gross (Schrift 3, wie bisher), Nebentyp klein darunter (Schrift 2);
+// ohne Nebentyp wie bisher in einer Zeile. Eigene Funktion, damit eine andere Anordnung (z. B. Variante C mit farbigen Schildern) spaeter nur hier getauscht wird.
+// printUmlautOutlined/umlautLen stehen weiter unten (die Prototypen erzeugt die Arduino IDE, wie schon bei den alten Typschildern).
+static void drawBattleTypeLabels(int cx, const DexEntry &e) {
+  const char *n1 = typeName(e.type);
+  if (e.type2 == TYPE_NONE) {
+    printUmlautOutlined(n1, cx - umlautLen(n1) * 9, 124, 3, TYPE_COLOR[e.type]);
+    return;
+  }
+  const char *n2 = typeName(e.type2);
+  printUmlautOutlined(n1, cx - umlautLen(n1) * 9, 114, 3, TYPE_COLOR[e.type]);
+  printUmlautOutlined(n2, cx - umlautLen(n2) * 6, 143, 2, TYPE_COLOR[e.type2]);
 }
 
 void renderBattle() {
@@ -5581,13 +5693,13 @@ void renderBattle() {
     battleBallY = groundY - 90;
     if (!(shieldOn && (int)battleBallX - 14 <= shCx + 10)) {   // seit 6.96: der Schuss verschwindet an der Glitzer-Blase (seit 7.01 auch an der Herz-Blase)
       if (weAttack && !battleWillMiss && battleRollHeartHit()) drawBattleShotHeart((int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 7.01: Herzangriff fliegt als grosses Herz
-      else drawBattleShot(DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, (int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 6.65: Geschoss je Typ
+      else drawBattleShot(battleShotType, (int)battleBallX, (int)battleBallY, ex > sx ? 1 : -1, now);   // seit 6.65: Geschoss je Typ; seit 8.00 der gewuerfelte Angriffstyp
     }
   }
 
   if (battlePhase == 2 && battleLastHit > 0) {   // seit 6.65: Aufprallfunke in Typfarbe am getroffenen Pokemon (erste 450 ms)
     uint32_t el = battlePhaseUntil > now ? 900 - (battlePhaseUntil - now) : 900;
-    if (el < 450) drawBattleImpact((weAttack && battleFx == 4) ? 17 : DEX_TBL[weAttack ? pet.speciesId : battleOppDex].type, weAttack ? ox : px, groundY - 90, (int)(el * 100 / 450), battleLastHit == 2);   // seit 7.01: Herzangriff rosa
+    if (el < 450) drawBattleImpact((weAttack && battleFx == 4) ? 18 : battleShotType, weAttack ? ox : px, groundY - 90, (int)(el * 100 / 450), battleLastHit == 2);   // seit 7.01: Herzangriff rosa (seit 8.00 Index 18, 17 = Fee)
     if (battleFx == 2) {   // Glitzer-Treffer (seit 6.98 groesser und dichter): 12 Sternfunken ausser, 700 ms, dazu eine zweite innere Welle (8 Funken) von 120 bis 620 ms
       if (el < 700) drawGoldBurst(ox, groundY - 90, (int)(el * 100 / 700), 12, 86, 22, 0.0f);
       if (el >= 120 && el < 620) drawGoldBurst(ox, groundY - 90, (int)((el - 120) * 100 / 500), 8, 44, 16, 0.7f);
@@ -5603,27 +5715,21 @@ void renderBattle() {
 
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  char ourLine[26], oppLine[26];
+  char ourLine[40], oppLine[40];
   snprintf(ourLine, sizeof(ourLine), "%s Lv.%u", dexName(pet.speciesId), pet.level());
   snprintf(oppLine, sizeof(oppLine), "%s Lv.%u", dexName(battleOppDex), battleOppLevel);
-  gfx->setCursor(CX - (int)strlen(ourLine) * 6, 22);
-  gfx->print(ourLine);
-  gfx->setCursor(CX - 12, 44);
-  gfx->print("VS");
-  gfx->setCursor(CX - (int)strlen(oppLine) * 6, 66);
-  gfx->print(oppLine);
+  // seit 8.00: Namen mit Umlaut-Punkten (printUmlaut) und die Zeilen auf y = 30 / 47 / 64 (vorher 22 / 44 / 66), damit auch lange Namen im runden Rand bleiben
+  printUmlaut(ourLine, CX - umlautLen(ourLine) * 6, 30, 2, UI_INK);
+  printUmlaut("VS", CX - 12, 47, 2, UI_INK);
+  printUmlaut(oppLine, CX - umlautLen(oppLine) * 6, 64, 2, UI_INK);
 
   // tipo de cada uno, justo encima de su sprite -- entre los nombres de
   // arriba y los bichos, para ver de un vistazo quien tiene ventaja.
   // Desaparece en cuanto se conoce el resultado: se solapaba con el
   // mensaje de victoria/derrota
   if (!battleOver) {
-    uint8_t ourType = DEX_TBL[pet.speciesId].type;
-    uint8_t oppType = DEX_TBL[battleOppDex].type;
-    const char *ourTypeName = typeName(ourType);
-    const char *oppTypeName = typeName(oppType);
-    printUmlautOutlined(ourTypeName, px - umlautLen(ourTypeName) * 9, 124, 3, TYPE_COLOR[ourType]);
-    printUmlautOutlined(oppTypeName, ox - umlautLen(oppTypeName) * 9, 124, 3, TYPE_COLOR[oppType]);
+    drawBattleTypeLabels(px, DEX_TBL[pet.speciesId]);
+    drawBattleTypeLabels(ox, DEX_TBL[battleOppDex]);
   }
 
   if (battleOver) {
@@ -5814,6 +5920,7 @@ void printUmlaut(const char *s, int x, int y, uint8_t size, uint16_t color) {
     if (umlaut) {
       int d = (size >= 3) ? 2 : 1;
       int dotY = y - d * 3 + 3;
+      if (size < 3 && c >= 'A' && c <= 'Z') dotY = y - 3;   // seit 8.00: Grossbuchstaben in Schrift 1/2: Punkte 3 px ueber der Oberkante (vorher auf ihr)
       gfx->fillCircle(cx + cw / 2 - d * 2 - 2, dotY, d, color);  // punto izquierdo: 1px mas a la izquierda
       gfx->fillCircle(cx + cw / 2 + d * 2 - 1, dotY, d, color);  // punto derecho: sin cambio
     }
@@ -6271,11 +6378,11 @@ void renderCardProfile() {
   gfx->setTextSize(hts);
   printUmlaut(head, CX - hlen * (hts == 3 ? 9 : 6), hts == 3 ? 34 : 40, hts, d.accent);
   if (pet.nick[0]) {  // especie real bajo el apodo
-    const char *sp = dexName(pet.speciesId);
+    char sp[40];
+    snprintf(sp, sizeof(sp), "(%s)", dexName(pet.speciesId));
     gfx->setTextColor(UI_TRACK);
     gfx->setTextSize(2);
-    gfx->setCursor(CX - (strlen(sp) + 2) * 6, 64);
-    gfx->printf("(%s)", sp);
+    printUmlaut(sp, CX - umlautLen(sp) * 6, 64, 2, UI_TRACK);   // seit 8.00 mit Umlaut-Punkten
   }
 
   // retrato grande animado
@@ -7036,8 +7143,7 @@ void renderTripSoloResult() {
     gfx->setTextSize(3);
     // Optik B: Textblock (1-2 Zeilen) bleibt mittig, rutscht bei weniger Zeilen nach unten
     int ty = LOOK_B ? 134 + (tripSoloResultNew ? 17 : 34) : 280;
-    gfx->setCursor(CX - (int)strlen(msg) * 9, ty);
-    gfx->print(msg);
+    printUmlaut(msg, CX - umlautLen(msg) * 9, ty, 3, LOOK_B ? ink : UI_INK);   // seit 8.00 mit Umlaut-Punkten
     if (tripSoloResultNew) {
       gfx->setCursor(CX - (int)strlen(T(S_TRIP_NEW)) * 9, LOOK_B ? ty + 34 : 314);
       gfx->print(T(S_TRIP_NEW));
@@ -7280,8 +7386,7 @@ void renderTripResult() {
     // Optik B: Textblock (1-3 Zeilen) bleibt mittig, rutscht bei weniger Zeilen nach unten
     int nLines = 1 + (tripEncNew[tripResultIndex] ? 1 : 0) + (tripEncBerry[tripResultIndex] ? 1 : 0);
     int ty = LOOK_B ? 134 + (3 - nLines) * 17 : 280;
-    gfx->setCursor(CX - (int)strlen(msg) * 9, ty);
-    gfx->print(msg);
+    printUmlaut(msg, CX - umlautLen(msg) * 9, ty, 3, LOOK_B ? ink : UI_INK);   // seit 8.00 mit Umlaut-Punkten
 
     int ny = LOOK_B ? ty + 34 : 314;
     if (tripEncNew[tripResultIndex]) {
@@ -8001,11 +8106,10 @@ void renderFavSlot() {
     int by = 150 + i * 66;
     gfx->fillRoundRect(83, by, 300, 52, 12, UI_WHITE);
     gfx->drawRoundRect(83, by, 300, 52, 12, UI_INK);
-    char line[28];
+    char line[40];
     snprintf(line, sizeof(line), "%d  %s", i + 1, dexName(pet.favorites[i]));
     gfx->setTextColor(UI_INK);
-    gfx->setCursor(CX - (int)strlen(line) * 6, by + 18);
-    gfx->print(line);
+    printUmlaut(line, CX - umlautLen(line) * 6, by + 18, 2, UI_INK);   // seit 8.00 mit Umlaut-Punkten
   }
   gfx->setTextColor(UI_INK);
   printUmlaut(T(S_DETAIL_BACK), CX - umlautLen(T(S_DETAIL_BACK)) * 6, 398, 2, UI_INK);
@@ -8047,7 +8151,7 @@ void renderGallery() {
     gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
     const DexEntry &d = DEX_TBL[galleryDetail];
     bool reg = pet.isRegistered(galleryDetail);
-    char head[24];
+    char head[40];
     snprintf(head, sizeof(head), "N.%03d %s%s", galleryDetail,
              pet.isShinyRegistered(galleryDetail) ? "*" : "", reg ? dexName(galleryDetail) : "???");
     gfx->setTextColor(reg ? d.accent : UI_INK);
@@ -8094,30 +8198,33 @@ void renderGallery() {
         gfx->print(nm);
       }
     } else {
-      // info: tipo (con su color oficial), begegnungen, tasa de victorias, criado
+      // info: Typ (mit offizieller Farbe), Nebentyp (seit 8.00 statt "Begegnungen"), Gewinnquote, grossgezogen
       gfx->setTextSize(3);
       int ty = 140;
-      const char *typeLbl = T(S_INFO_TYPE);
-      const char *tName = typeName(d.type);
-      char full[32];
-      snprintf(full, sizeof(full), "%s %s", typeLbl, tName);
-      int sx = CX - (int)umlautLen(full) * 9;
-      gfx->setTextColor(UI_INK);
-      gfx->setCursor(sx, ty);
-      printUmlaut(typeLbl, sx, ty, 3, UI_INK);
-      gfx->setTextColor(TYPE_COLOR[d.type]);
-      printUmlaut(tName, sx + ((int)strlen(typeLbl) + 1) * 18, ty, 3, TYPE_COLOR[d.type]);
+      auto typeLine = [&](const char *lbl, const char *nm, uint16_t col, int y) {
+        char full[40];
+        snprintf(full, sizeof(full), "%s %s", lbl, nm);
+        int sx = CX - umlautLen(full) * 9;
+        printUmlaut(lbl, sx, y, 3, UI_INK);
+        printUmlaut(nm, sx + (umlautLen(lbl) + 1) * 18, y, 3, col);
+      };
+      typeLine(T(S_INFO_TYPE), typeName(d.type), TYPE_COLOR[d.type], ty);
+      if (d.type2 != TYPE_NONE) typeLine(T(S_INFO_TYPE2), typeName(d.type2), TYPE_COLOR[d.type2], ty + 54);
+      else {   // kein Nebentyp: breiter Gedankenstrich, wie bei der Gewinnquote ohne Kampf
+        const char *lbl = T(S_INFO_TYPE2);
+        int n = umlautLen(lbl) + 2;          // Beschriftung + Leerzeichen + Strich
+        int sx = CX - n * 9;
+        printUmlaut(lbl, sx, ty + 54, 3, UI_INK);
+        gfx->fillRect(sx + (n - 1) * 18, ty + 54 + 9, 18, 3, UI_INK);
+      }
 
       uint16_t bt = pet.dexBattleTotal[galleryDetail], bw = pet.dexBattleWins[galleryDetail];
       uint16_t winPct = bt ? (uint16_t)((uint32_t)bw * 100 / bt) : 0;
-      char l2[28], l3[28], l4[28];
-      snprintf(l2, sizeof(l2), "%s %u", T(S_INFO_MEETINGS), pet.dexEncounters[galleryDetail]);
+      char l3[28], l4[28];
       if (bt) snprintf(l3, sizeof(l3), "%s %u%%", T(S_INFO_WINRATE), winPct);
       else snprintf(l3, sizeof(l3), "%s -", T(S_INFO_WINRATE));  // seit 6.79: noch nie gekaempft -> Gedankenstrich (unten gezeichnet)
       snprintf(l4, sizeof(l4), "%s %u", T(S_INFO_RAISED), pet.dexRaised[galleryDetail]);
       gfx->setTextColor(UI_INK);
-      gfx->setCursor(CX - (int)strlen(l2) * 9, ty + 54);
-      gfx->print(l2);
       gfx->setCursor(CX - (int)strlen(l3) * 9, ty + 108);
       if (bt) gfx->print(l3);
       else {
@@ -8158,6 +8265,13 @@ void renderGallery() {
   gfx->setTextSize(3);
   gfx->setCursor(CX - strlen(head) * 9, 26);
   gfx->print(head);
+  if (!sdReady) {   // seit 8.02: Grund fuer die fehlenden Bilder (SD nicht eingebunden)
+    const char *sh = T(S_SD_LOST);
+    gfx->setTextSize(2);
+    gfx->setTextColor(lerp565(UI_INK, UI_BG_DAY, 1, 3));
+    gfx->setCursor(CX - (int)strlen(sh) * 6, 54);
+    gfx->print(sh);
+  }
 
   for (int r = 0; r < 4; r++) {
     for (int c = 0; c < 4; c++) {
@@ -8303,7 +8417,11 @@ void drawHeader(const char *name, uint16_t nameColor, const char *msg) {
   drawBattery();
   gfx->setTextColor(nameColor);
   gfx->setTextSize(3);
-  printUmlaut(name, CX - umlautLen(name) * 9, 52, 3, nameColor);
+  {   // seit 8.00: lange Zeilen (Name + " Lv.NN", mehr als 16 Zeichen) in Schrift 2, sonst ragen sie ueber den runden Rand
+    int nl = umlautLen(name);
+    if (nl > 16) printUmlaut(name, CX - nl * 6, 57, 2, nameColor);
+    else printUmlaut(name, CX - nl * 9, 52, 3, nameColor);
+  }
   gfx->setTextColor(inkColor());
   if (sleepMsgId == S_BATTLE_NO_OPP1 && millis() < sleepMsgUntil) {
     // ahora son dos lineas cortas fijas: cabe con letra grande, igual que
@@ -8517,16 +8635,17 @@ void drawPet() {
   int fi = flashIdxForDex(pet.speciesId);
   if (fi < 0) {
     // sin SD y sin sprite de flash: aviso claro de que faltan sprites
+    // seit 8.02: ohne grosses "?", der Text steht oben im Himmelbereich (dort gut lesbar, nicht auf dem dunklen Wasser);
+    // SD nicht eingebunden oder Lesefehler = voruebergehendes SD-Problem (es wird automatisch neu versucht);
+    // "Auf die SD laden" nur noch, wenn die Karte lesbar ist und die Sprites wirklich fehlen
+    bool sdTrouble = !sdReady || pmd.lastRc == 2;
     gfx->setTextColor(inkColor());
-    gfx->setTextSize(6);
-    gfx->setCursor(CX - 18, PET_CY - 80);
-    gfx->print("?");
     gfx->setTextSize(2);
-    const char *l1 = T(S_NO_SPRITES);
-    gfx->setCursor(CX - (int)strlen(l1) * 6, PET_CY - 4);
+    const char *l1 = T(sdTrouble ? S_SD_LOST : S_NO_SPRITES);
+    gfx->setCursor(CX - (int)strlen(l1) * 6, 122);
     gfx->print(l1);
-    const char *l2 = T(S_LOAD_SPRITES);
-    gfx->setCursor(CX - (int)strlen(l2) * 6, PET_CY + 20);
+    const char *l2 = T(sdTrouble ? S_SD_RETRY : S_LOAD_SPRITES);
+    gfx->setCursor(CX - (int)strlen(l2) * 6, 142);
     gfx->print(l2);
     return;
   }

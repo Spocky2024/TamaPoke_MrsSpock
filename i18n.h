@@ -47,7 +47,7 @@ enum StrId : uint8_t {
   // ficha: combate
   S_BATTLE, S_STAT_ATK, S_STAT_DEF, S_STAT_SPE, S_STAT_WGT, S_TRAIN_STR,
   S_BATTLE_WIN, S_BATTLE_LOSE,
-  S_INFO_TYPE, S_INFO_MEETINGS, S_INFO_WINRATE, S_INFO_RAISED,
+  S_INFO_TYPE, S_INFO_TYPE2, S_INFO_WINRATE, S_INFO_RAISED,   // seit 8.00: S_INFO_TYPE2 ("Nebentyp:") ersetzt die Zeile "Begegnungen"
   S_WGT_THIN, S_WGT_NORMAL, S_WGT_THICK, S_WGT_FAT,
   // ficha: medallas
   S_MEDALS_FMT,
@@ -67,6 +67,7 @@ enum StrId : uint8_t {
   S_EVO_Q, S_EVO_KEEP, S_FAR_Q, S_FAR_GO, S_FAR_STAY,
   S_CHOOSE_STARTER,  // titulo de la eleccion del inicial (primera vez)
   S_NO_SPRITES, S_LOAD_SPRITES,  // aviso cuando falta el sprite en la SD
+  S_SD_LOST, S_SD_RETRY,         // seit 8.02: SD nicht erkannt / nicht lesbar, es wird neu versucht
   // ausflug / trip: contador de pasos
   S_TRIP, S_TRIP_STEPS, S_TRIP_CANCEL, S_TRIP_TOTAL, S_TRIP_NO_SENSOR, S_TRIP_REALLY,
   S_WD_SUN, S_WD_MON, S_WD_TUE, S_WD_WED, S_WD_THU, S_WD_FRI, S_WD_SAT,

@@ -1,7 +1,43 @@
 TamaPoke -- Changelog
 =====================
 
-v7.14 (current) -- Graveyard: the lit windows of the haunted house flicker more calmly (one roll every 1.5 s instead of 0.16 s); changelog shortened and now in English
+v7.17 (current) -- SD card: more reliable start and automatic recovery (same SD changes as 8.02)
+1) Start: the SD card is now mounted before the display is switched on, with up to 3 attempts (pauses of 150 and 300 ms) and a fixed clock of 20 MHz. A single failed attempt
+   while the power is still settling no longer leaves the board without sprites and with an empty Pokedex until the next restart. Without a card the start takes a little longer.
+2) While running: if the card is not mounted or the Pokedex thumbnails are missing, the board tries again after 2, 4, 8 and 16 s and then every 30 s (for about 3.5 minutes; the
+   sprite retry goes on after that), and it loads the thumbnails even when the card itself is fine (before: one retry after 60 s, thumbnails only together with a new mount). The
+   sprite of the main Pokemon is retried after 3, 5, 8 and 12 s and then every 20 s (before: every 60 s) and is reloaded at once when the card is back.
+3) Messages: if the card was not recognised or could not be read, the main screen says "SD not found / Trying again ..." instead of "No sprites / Load them onto the SD". That
+   text now appears only when the card is readable and the sprite files are really missing. Both texts moved up into the sky area; the large question mark is gone. The Pokedex
+   shows the hint "SD not found" under the region name while no card is mounted, and an open Pokedex page is redrawn when the card or the thumbnails come back.
+4) Serial log: the reason of the last reset is printed at the start ("[Boot] Reset-Grund: ..." with the code number, for example brownout = supply voltage dropped), and every
+   failed mount attempt is logged.
+5) Web installer 7.17: new version number only.
+6) Nothing else changed: apart from TamaPoke.ino, sdmon.cpp, sdmon.h, i18n.cpp, i18n.h and this file, all files are identical to 7.16 (the save game format is unchanged).
+
+v7.16 -- Second type, Fairy type and the current type chart (as in 8.00)
+1) Pokedex info page: the line "Meetings" is replaced by "2nd type" (a dash if the species has only one type). The meetings counter is still kept in the save game, so saves and
+   backups stay exchangeable with 7.15.
+2) Second type: species with two types now use both (for example Bulbasaur: Grass and Poison). In battle every attack uses the main type of the attacker (2 of 3 attacks) or its
+   second type (1 of 3), with the matching animation; the damage multiplies the factors against both types of the defender (x4 ... x0.25; an immune type stays x0). The battle
+   screen shows the main type large and the second type small below it.
+3) New type Fairy (18th type) with the current type chart (Steel now takes normal damage from Ghost and Dark). Eight species now have Fairy as main type: Clefairy, Clefable,
+   Cleffa, Togepi, Togetic, Snubbull, Granbull, Togekiss. New Fairy attack animation (fairy dust) and impact (pink sparkles).
+4) Names: the three header lines of the battle screen (name, VS, name) moved a little (y 30 / 47 / 64); a name line in the main header with more than 16 characters (for example a
+   shiny with a long name and its level) uses the smaller font; umlaut dots are drawn in more places (starter choice, release dialog, favorites, trip messages) and, in the small
+   font, the dots over capital letters sit 3 px higher.
+5) Web installer 7.16: new version number only.
+6) Nothing else changed: apart from TamaPoke.ino, dex.h, i18n.cpp, i18n.h and this file, all files are identical to 7.15 (the save game format is unchanged).
+
+v7.15 -- Step-counter trip: lower power use while the display is dark
+1) During a step-counter trip, while the display is dark (90 s without a touch) or switched off with the PWR key, the processor now runs at 80 MHz instead of 240 MHz
+   and sleeps 2 ms after every pass of the main loop (before: full speed without any pause). Step counting is unchanged: the motion sensor is still read every 40 ms.
+2) When the display is switched on again or the trip ends, the full speed of 240 MHz is restored before the first image is drawn.
+3) The serial monitor prints a line starting with [PWR] when this power-saving mode starts and when it ends.
+4) Web installer 7.15: new version number only.
+5) Nothing else changed: all other files are identical to 7.14.
+
+v7.14 -- Graveyard: the lit windows of the haunted house flicker more calmly (one roll every 1.5 s instead of 0.16 s); changelog shortened and now in English
 1) Graveyard background (look B): each of the five lit windows of the haunted house is now re-rolled every 1.5 s instead of every 0.16 s. By day a window changes about every 3 s
    (before: about 3 times per second), at night about every 8 s (before: about once per second). The chances (a window is out in about 35 % of the rolls by day and about 10 % at
    night), the colors and the positions are unchanged.

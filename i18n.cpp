@@ -31,7 +31,7 @@ static const char *const STRINGS[TEXT_LANGS][STR_COUNT] = {
     "AGE %lu days (best %lu)", "AGE %lu day (best %lu)", "tap name: rename",
     "BATTLE", "ATK", "DEF", "SPD", "WEIGHT", "TRAINING",
     "You won!", "You lost...",
-    "Type:", "Meetings:", "Win rate:", "raised:",
+    "Type:", "2nd type:", "Win rate:", "raised:",
     "agile", "normal", "lazy", "fat",
     "MEDALS %d/%d",
     "NAME:", "tap to go back",
@@ -44,6 +44,7 @@ static const char *const STRINGS[TEXT_LANGS][STR_COUNT] = {
     "Evolve?", "Keep form", "Say goodbye?", "Goodbye", "Stay together",
     "Choose your starter",
     "No sprites", "Load them onto the SD",
+    "SD not found", "Trying again ...",
     "TRIP", "STEPS", "End Trip", "Total:", "Sensor not found", "Really?",
     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
     "Go on a trip", "Today:", "Magic Berry:", "Eat Magic Berry",
@@ -108,7 +109,7 @@ static const char *const STRINGS[TEXT_LANGS][STR_COUNT] = {
     "ALTER %lu Tage (Rekord %lu)", "ALTER %lu Tag (Rekord %lu)", "Name tippen: umbenennen",
     "KAMPF", "ATK", "DEF", "SPD", "GEWICHT", "TRAINING",
     "Gewonnen!", "Verloren...",
-    "Typ:", "Begegnungen:", "Gewinnquote:", "Grossgezogen:",
+    "Typ:", "Nebentyp:", "Gewinnquote:", "Grossgezogen:",
     "flink", "normal", "tr`age", "dick",
     "MEDAILLEN %d/%d",
     "NAME:", "tippen f`ur zur`uck",
@@ -121,6 +122,7 @@ static const char *const STRINGS[TEXT_LANGS][STR_COUNT] = {
     "Entwickeln?", "Form behalten", "Abschied nehmen?", "Lebwohl", "Zusammen bleiben",
     "W`ahle dein Starter",
     "Keine Sprites", "Auf die SD laden",
+    "SD nicht erkannt", "Neuer Versuch ...",
     "AUSFLUG", "SCHRITTE", "Ausflug beenden", "Gesamt:", "Sensor nicht gefunden", "Wirklich?",
     "Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag",
     "Mache einen Ausflug", "Heute:", "Zauberbeeren:", "Zauberbeere essen",
@@ -182,14 +184,14 @@ static const char *const MED_DSC[TEXT_LANGS][MED_COUNT] = {
 };
 
 // nombres de tipo para la pantalla de info del dex, mismo orden que el
-// enum Type (TYPE_NORMAL...TYPE_DRAGON)
+// enum Type (TYPE_NORMAL...TYPE_FAIRY; seit 8.00 18 Typen mit Fee/Fairy am Ende)
 static const char *const TYPE_NAME[TEXT_LANGS][TYPE_COUNT] = {
   { "Normal", "Fire", "Water", "Grass", "Electric", "Ice", "Fighting",
     "Poison", "Ground", "Psychic", "Bug", "Rock", "Ghost", "Dragon",
-    "Flying", "Dark", "Steel" },
+    "Flying", "Dark", "Steel", "Fairy" },
   { "Normal", "Feuer", "Wasser", "Pflanze", "Elektro", "Eis", "Kampf",
     "Gift", "Boden", "Psycho", "K`afer", "Gestein", "Geist", "Drache",
-    "Flug", "Unlicht", "Stahl" },
+    "Flug", "Unlicht", "Stahl", "Fee" },
 };
 
 // MIX usa los mismos textos que EN (solo dexName() cambia para MIX)
@@ -199,7 +201,7 @@ const char *T(StrId id) { return STRINGS[textLang()][id]; }
 const char *medalName(int i)  { return MED_NAME[textLang()][i]; }
 const char *medalLabel(int i) { return MED_LBL[textLang()][i]; }
 const char *medalDesc(int i)  { return MED_DSC[textLang()][i]; }
-const char *typeName(int t)   { return TYPE_NAME[textLang()][t]; }
+const char *typeName(int t)   { if (t < 0 || t >= TYPE_COUNT) t = 0; return TYPE_NAME[textLang()][t]; }   // seit 8.00 mit Bereichspruefung (TYPE_NONE darf nie ins Leere greifen)
 
 void loadLang() {
   Preferences p;

@@ -38,6 +38,7 @@ struct PmdMon {
   uint8_t *blob = nullptr;
   PmdAct acts[PMD_NACTS];
 
+  uint8_t lastRc = 0;   // seit 8.02: Ergebnis des letzten Ladeversuchs (0 ok, 1 Datei fehlt, 2 SD-/Lesefehler, 3 kaputt, 4 kein PSRAM)
   bool load(uint16_t dexNum, bool shiny = false);  // seit 6.72: mit Wiederholung + SD neu einbinden
   int loadTry(uint16_t dexNum, bool shiny, const char **why);  // ein Versuch: 0 ok, 1 Datei fehlt, 2 SD/Lesefehler, 3 kaputte Daten, 4 kein PSRAM
   void unload();
@@ -57,6 +58,7 @@ extern SdThumbs thumbs;
 bool sdBegin();                 // monta la SD (SDMMC 1-bit), true si hay tarjeta
 bool sdFormatNow();             // seit 6.73: nur auf USB-Befehl SDFORMAT; formatiert nie eine lesbare Karte
 bool sdRemount(uint32_t minGapMs);  // seit 6.72: SD neu einbinden (NIE formatieren); hoechstens alle minGapMs
+bool sdHeal(bool spriteMissing);    // seit 8.02: staffelnde Selbstheilung (Karte + Miniaturen); true = gerade wieder da
 void sdDiag(const char *what, uint16_t dex, int attempt, const char *why);  // Fehlerzeile + Speicherstand (Serial)
 bool sdSerialCommand(const String &line);  // PUT/LS por USB; true si la maneja
 extern bool sdReady;
